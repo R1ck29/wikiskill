@@ -11,7 +11,14 @@ from unittest import mock
 from tests.fakes import TempDirTest
 from wikiskill.config import ConfigError, load_suite
 from wikiskill.patching import PatchError, apply_edits, unified_diff
-from wikiskill.skills import SkillError, apply_proposal, load_skills, render_skill_section, validate_skill_md
+from wikiskill.skills import (
+    MAX_SKILL_LINES,
+    SkillError,
+    apply_proposal,
+    load_skills,
+    render_skill_section,
+    validate_skill_md,
+)
 from wikiskill.util import extract_json_object, truncate
 from wikiskill.workspace import LockBusy, Workspace
 
@@ -131,6 +138,25 @@ class SkillsTest(unittest.TestCase):
             section = render_skill_section(load_skills(cand2))
             self.assertIn('<skill name="csv-cleaning">', section)
             self.assertEqual(render_skill_section([]), "")
+
+    def test_skill_line_limit(self):
+        def create(n):
+            return {"action": "create", "name": "csv-cleaning", "purpose_md": "",
+                    "skill_md": SKILL + "x\n" * (n - SKILL.count("\n"))}
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            apply_proposal(base / "none", create(MAX_SKILL_LINES), base / "ok")  # exactly at the limit
+            with self.assertRaisesRegex(SkillError, "limit 500"):
+                apply_proposal(base / "none", create(MAX_SKILL_LINES + 1), base / "out")
+            big = base / "big" / "csv-cleaning"  # an existing skill already over the limit
+            big.mkdir(parents=True)
+            (big / "SKILL.md").write_text(create(MAX_SKILL_LINES + 10)["skill_md"], encoding="utf-8")
+            with self.assertRaises(SkillError):
+                apply_proposal(base / "big", {"action": "patch", "name": "csv-cleaning", "edits": [
+                    {"op": "append", "content": "more"}]}, base / "out")
+            _, diff = apply_proposal(base / "big", {"action": "patch", "name": "csv-cleaning", "edits": [
+                {"op": "replace", "target": "# Steps\n1. Strip commas.\n", "content": ""}]}, base / "out")
+            self.assertIn("-1. Strip commas.", diff)  # shrinking an over-limit skill is allowed
 
     def test_invalid_proposals(self):
         with tempfile.TemporaryDirectory() as tmp:

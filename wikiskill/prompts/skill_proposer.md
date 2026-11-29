@@ -65,6 +65,7 @@ and whose `description` (1-1024 characters) says what the skill does and when to
 name: clean-csv-numbers
 description: Normalize numbers in CSV files before aggregating. Use when summing or averaging CSV columns.
 ---
+SKILL.md must stay within 500 lines; shorten it rather than let it grow past that.
 Active skills can be read at `skills/<name>/SKILL.md` and `skills/<name>/PURPOSE.md`.
 
 ## How to call tools (harness note)
