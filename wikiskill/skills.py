@@ -17,6 +17,8 @@ from .util import is_windows_reserved, read_text, write_text
 
 NAME_RE = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
 MAX_NAME, MAX_DESCRIPTION = 64, 1024
+# agents often stop reading long instruction files partway without saying so (Anthropic: keep SKILL.md under 500 lines)
+MAX_SKILL_LINES = 500
 # ends every exported SKILL.md, so a later export knows wikiskill wrote it ("feedback": kept from 0.2.0 exports)
 EXPORT_MARK = "<!-- wikiskill:feedback -->"
 
@@ -133,6 +135,10 @@ def apply_proposal(src: Path, proposal: dict, dst: Path) -> tuple[str, str]:
     skill_dir = dst / name
     old = read_text(skill_dir / "SKILL.md") if (skill_dir / "SKILL.md").is_file() else None
     new = _create(skill_dir, name, proposal) if action == "create" else _patch(skill_dir, name, proposal, old)
+    lines = len(new.splitlines())
+    if lines > MAX_SKILL_LINES and (old is None or lines > len(old.splitlines())):
+        raise SkillError(f"SKILL.md would have {lines} lines (limit {MAX_SKILL_LINES}); "
+                         "shorten it (merge or drop redundant steps) instead of growing it")
     return name, unified_diff(old or "", new, f"{name}/SKILL.md", is_new=old is None)
 
 
