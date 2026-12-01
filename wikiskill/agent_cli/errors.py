@@ -20,8 +20,10 @@ arrive as HTTP 429 with the category `rate_limit` (measured: "You've hit your 5-
 5:10am"), so their wording is checked before everything else. Only wording about the plan's limit is a
 usage limit; a bare "rate limit reached" is a short-term 429 and is retried. Explicit spend wording ("out of
 credits") and a named plan limit ("usage limit", "5-hour limit") stay fatal whatever retry hint follows them.
-Wording about a short window ("rate limit", "per minute", "retry after 2 seconds") only settles messages that
-name neither: "quota exceeded for tokens per minute" and "limit reached · resets in 12 seconds" pass in seconds. Codex's wording is the one of
+Generic wording ("exceeded your current quota", "hit your ... limit", "limit will reset", "limit reached ·
+resets") is billing or a usage limit only without wording about a short window ("rate limit", "per minute",
+"retry after 2 seconds"): "you exceeded your current quota for tokens per minute", "you've hit your requests
+per minute limit" and "your rate limit will reset in 12 seconds" pass in seconds. Codex's wording is the one of
 codex-rs/protocol/src/error.rs at rust-v0.172.0. Unrecognised failures stay `unknown` and are retried,
 as every failure was before this table existed.
 """
@@ -44,15 +46,17 @@ _CATEGORIES = {
 # checked before _USAGE_LIMIT: workspace credits, spend caps an owner or admin sets, API spend limits
 # (OpenAI's insufficient_quota: "You exceeded your current quota, please check your plan and billing details")
 _SPEND = re.compile(r"out of credits|spend (?:cap|limit)|check your plan and billing|insufficient_quota"
-                    r"|exceeded your current quota|to use codex with your chatgpt plan", re.IGNORECASE)
+                    r"|to use codex with your chatgpt plan", re.IGNORECASE)
 # the plan's limit by name (also Claude Code's "5-hour limit reached ∙ resets 11am"), whatever retry hint follows
-_USAGE_LIMIT = re.compile(r"usage limit|hit your (?![\w\- ]{0,40}rate.?limit)[\w\- ]{0,40}limit|limit will reset"
-                          r"|(?:hour|daily|weekly) limit reached", re.IGNORECASE)
-# a limit that passes in seconds or minutes: a bare "limit reached · resets ..." with it is a short 429
+_USAGE_LIMIT = re.compile(r"usage limit|\d+.?hour limit|(?:daily|weekly) limit\b", re.IGNORECASE)
+# a limit that passes in seconds or minutes: generic quota or limit wording with it is a short 429
 _SHORT_WINDOW = re.compile(r"rate.?limit|too many requests|per (?:second|minute)\b"
                            r"|(?:retry after|resets? in|try again in) \d+(?:\.\d+)? ?(?:ms|s|secs?|seconds?)\b",
                            re.IGNORECASE)
-_RESET_AFTER = re.compile(r"limit reached\W{1,5}resets", re.IGNORECASE)  # unnamed: a usage limit unless short
+# generic wording: billing or the plan's limit, unless it names a short window
+_SPEND_UNLESS_SHORT = re.compile(r"exceeded your current quota", re.IGNORECASE)
+_USAGE_UNLESS_SHORT = re.compile(r"hit your [\w\- ]{0,40}limit|limit will reset|limit reached\W{1,5}resets",
+                                 re.IGNORECASE)
 _WORDING = [(kind, re.compile(pattern, re.IGNORECASE)) for kind, pattern in (
     ("auth", r"not logged in|/login|invalid api key|authenticat|unauthorized|\b40[13]\b|oauth token"),
     ("billing", r"credit balance|billing|payment required|\b402\b"),
@@ -97,8 +101,13 @@ def _kind(message: str, category: str | None, status: int | None, subtype: str |
         return _SUBTYPES[subtype]
     if _SPEND.search(message):
         return "billing"
-    if _USAGE_LIMIT.search(message) or (_RESET_AFTER.search(message) and not _SHORT_WINDOW.search(message)):
+    if _USAGE_LIMIT.search(message):
         return "usage_limit"
+    if not _SHORT_WINDOW.search(message):
+        if _SPEND_UNLESS_SHORT.search(message):
+            return "billing"
+        if _USAGE_UNLESS_SHORT.search(message):
+            return "usage_limit"
     if category in _CATEGORIES:
         return _CATEGORIES[category]
     if isinstance(status, int) and not isinstance(status, bool):

@@ -211,8 +211,8 @@ RETRYABLE: frozenset[str]; FATAL: frozenset[str]                         # 下�
 | 種類 | 意味 | やり直す | 実行全体を止める | 見分け方 |
 |---|---|---|---|---|
 | `auth` | 未ログイン・認証切れ | × | ○ | claude: assistant の `error` が `authentication_failed` など、文面 `Not logged in`・`/login`・`Invalid API key`・`OAuth`、状態 401/403。codex: `401`・`Unauthorized`・`login` |
-| `usage_limit` | 契約の利用上限（リセット時刻まで待つしかない） | × | ○ | 文面 `usage limit`・`hit your … limit`・`limit will reset`（M3・M6）。**状態 429 より先に文面で判定する**。汎用の `limit reached` は一時的な 429（`rate limit reached`）にも当たるので使わない。上限を名指しした文面（`usage limit`・`5-hour limit`・`hit your … limit`。`hit your rate limit` は除く）は、`Try again in 30 seconds` のような再試行の目安があっても `usage_limit`。名指しのない `limit reached · resets …` は、短い時間枠の文面（`rate limit`・`per minute`・`retry after 2 seconds` など）があれば `usage_limit` にしない |
-| `billing` | 残高不足・請求の問題・所有者や管理者が設定した支出上限 | × | ○ | `billing_error`、`Credit balance`。codex 0.172.0 の `out of credits`・`spend cap`・`spend limit`・`Check your plan and billing details`（`codex-rs/protocol/src/error.rs`）、OpenAI の `insufficient_quota`。単なる `quota exceeded` は使わない（`quota exceeded for tokens per minute` は一時的な 429）。これらの文面は再試行の目安（`Retry after 2 seconds`）があっても `billing`。**`usage_limit` より先に判定する** |
+| `usage_limit` | 契約の利用上限（リセット時刻まで待つしかない） | × | ○ | 文面 `usage limit`・`hit your … limit`・`limit will reset`（M3・M6）。**状態 429 より先に文面で判定する**。汎用の `limit reached` は一時的な 429（`rate limit reached`）にも当たるので使わない。上限を名指しした文面（`usage limit`・`5-hour limit`・`daily limit`・`weekly limit`）は、`Try again in 30 seconds` のような再試行の目安があっても `usage_limit`。名指しのない汎用の文面（`hit your … limit`・`limit will reset`・`limit reached · resets …`）は、短い時間枠の文面（`rate limit`・`per minute`・`retry after 2 seconds` など）があれば `usage_limit` にしない（`Your rate limit will reset in 12 seconds`・`hit your requests per minute limit` は一時的な 429） |
+| `billing` | 残高不足・請求の問題・所有者や管理者が設定した支出上限 | × | ○ | `billing_error`、`Credit balance`。codex 0.172.0 の `out of credits`・`spend cap`・`spend limit`・`Check your plan and billing details`（`codex-rs/protocol/src/error.rs`）、OpenAI の `insufficient_quota`。単なる `quota exceeded` は使わない（`quota exceeded for tokens per minute` は一時的な 429）。これらの文面は再試行の目安（`Retry after 2 seconds`）があっても `billing`。**`usage_limit` より先に判定する**。汎用の `exceeded your current quota` は、短い時間枠の文面が無いときだけ `billing`（`exceeded your current quota for tokens per minute` は一時的な 429） |
 | `cost_cap` | 1 回の費用の上限（`--max-budget-usd`）に達した | × | ○（Budget の上限として扱う） | claude の `subtype` が `error_max_budget_usd` |
 | `bad_option` | CLI が引数を受け付けない（版の違い） | 版を調べ直して 1 回だけ | 直らなければ ○ | 0 以外で終了し、出力が失敗を名指ししていないとき、stderr に `unknown option`・`unexpected argument`・`unrecognized`（標準出力にバナーがあっても stderr を見る） |
 | `old_version` | 版は読めたが、自動の引数に要るもの（`REQUIRED`、claude の `--safe-mode`）が無い | × | ○ | 呼び出し側（`backends.base_args`）が、呼び出す前に付ける |
@@ -248,7 +248,8 @@ RETRYABLE: frozenset[str]; FATAL: frozenset[str]                         # 下�
 - **固定**: 設定ファイルに書いたとき、または Python から `BackendConfig` に `complete_args` / `agent_args` を渡したとき（省略は `None`）。
   0.11.0 と同じく**書いたとおりに丸ごと使い**、版に合わせた調整（道具の禁止の追加・`--max-budget-usd`）は行わない。
   古い設定ファイルはそのまま動く。固定した引数は `check` に表示しない（claude の `--settings` の JSON に秘密を書けるため）。
-  CLI やラッパーが失敗時にその値（JSON の中の文字列、codex の `-c key="value"` を解析した後の値と引用符の中の文字列、
+  CLI やラッパーが失敗時にその値（JSON の中の文字列、codex の `-c key="value"` の値と、その中の TOML の文字列を TOML 1.0 のとおりに
+  読んだ値（エスケープ・引用符付きのキー・複数行の文字列を含む）と書かれたままの値、
   `Bearer`・`Basic` の後の資格情報も）を出力し返しても、例外の文面・再試行のログ・`check` のエラーでは `[hidden]` に置き換える
   （`backends.redact`。失敗の種類は置き換える前の文面で決める）。文面の端で切れた一部や、文面全体がその値の切れ端（4 文字以上）
   であるときも隠す。一方、ホストとポートだけの URL（接続先）は隠さず、`token: expired` のようにラベルの後ろの理由を表す単語
@@ -395,8 +396,8 @@ v1 のまま。足すのは `wiki/archive/`・`wiki/lint.json` と `spend.json` 
 - 6.2 節の表の種類に分け、`retryable`（待てば直る）と `fatal`（実行全体を止める）を返すこと。
 - 判定の材料は、構造化された項目（claude の assistant イベントの `error`、`api_error_status`、`subtype`、`terminal_reason`）を先に、文面を後に使う。
   ただし利用上限は HTTP 429 として届くので（M6）、**利用上限の文面は状態コードより先に見る**。請求の問題や上限を名指しした文面は、
-  再試行の目安が付いていてもそのまま止める。短い時間枠の文面は、どちらも名指ししていない文面（`limit reached · resets in 12 seconds`）を
-  一時的な 429 と見分けるためにだけ使う。
+  再試行の目安が付いていてもそのまま止める。短い時間枠の文面は、どちらも名指ししていない汎用の文面（`exceeded your current quota`・`hit your … limit`・
+  `limit will reset`・`limit reached · resets`）を一時的な 429 と見分けるためにだけ使う。
 - 出力が無いまま終了した場合は、終了コードと stderr から分類する（`unknown option` → `bad_option`）。
 - 分類できないものは `unknown`（やり直す）にする。新しい文面に出会っても今より悪くならないこと。
 - 文面の規則は表（正規表現と種類の組）にして、テストで実際の文面（M2・M3・M6）を固定すること。

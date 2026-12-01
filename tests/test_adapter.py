@@ -33,6 +33,11 @@ from wikiskill.backends import (
 from wikiskill.config import ConfigError, Suite, Task
 from wikiskill.rollout import run_tasks
 
+try:
+    import tomllib
+except ImportError:  # Python 3.10
+    tomllib = None
+
 SCRIPT = r'''
 import json, os, sys
 with open(os.environ["SCRIPTED_CLI_PLAN"], encoding="utf-8") as f:
@@ -461,6 +466,56 @@ class FailureKindTest(ScriptedCLITestCase):
             self.assertIn("[hidden]", err, name)
         self.assertIn("unexpected value", backends.redact(echoes["parsed"], backends.secret_values(complete_args)))
 
+    def test_a_toml_override_is_read_as_toml_before_its_value_is_hidden(self):
+        """Third re-review of 0.12.0: a \\U escape, a quoted key with a space and a multi-line literal string
+        hid the value codex parses, so a wrapper that echoed it showed it in `check` and in the retry warning."""
+        overrides = {  # the -c override and the value a TOML parser (codex, tomllib) reads from it
+            r'model_providers.gw.experimental_bearer_token="GW-fake-\U00000072eview-0789"': "GW-fake-review-0789",
+            'model_providers."my gw".experimental_bearer_token="GW-fake-spaced-0789"': "GW-fake-spaced-0789",
+            "model_providers.gw.query_params.key='''\nGW-fake-multiline-0789'''": "GW-fake-multiline-0789",
+        }
+        complete_args = list(backends.DEFAULTS["codex"]["complete_args"])
+        for override in overrides:
+            complete_args += ["-c", override]
+        path = self.root / "backend.json"
+        path.write_text(json.dumps({"codex": {"retry_wait": 0, "retries": 1, "complete_args": complete_args}}),
+                        encoding="utf-8")
+        for parsed in overrides.values():
+            self.record.write_text("", encoding="utf-8")
+            self.plan({"stdout": "", "stderr": f"Error: unexpected value {parsed} (expected a table)\n", "exit": 1},
+                      version="codex-cli 0.172.0")
+            code, shown, err = self.run_check(path, "codex")
+            self.assertEqual(code, cli.EXIT_ERROR, parsed)
+            self.assertEqual(len(self.calls()), 2, parsed)  # one retry, so one retry warning
+            retried = [line for line in shown.splitlines() if "attempt 1/2" in line]
+            self.assertEqual(len(retried), 1, parsed)
+            self.assertIn("unexpected value [hidden] (expected a table)", retried[0])
+            self.assertIn("unexpected value [hidden] (expected a table)", err)
+            for piece in (parsed, parsed[3:], "fake-review", "fake-spaced", "fake-multiline"):
+                self.assertNotIn(piece, shown, parsed)
+
+    @unittest.skipUnless(tomllib, "tomllib arrived in Python 3.11")
+    def test_every_string_a_toml_parser_reads_from_an_override_is_hidden(self):
+        """The strings of a pinned override are the ones tomllib reads, in each TOML string form."""
+        def strings(data):
+            items = data.values() if isinstance(data, dict) else data if isinstance(data, list) else ()
+            return [data] if isinstance(data, str) else [text for item in items for text in strings(item)]
+        values = [r'"GW-fake-\U00000072eview-0789"', r'"tab\there\u00e9 \\ \"quoted\" \b\f\r"',
+                  "'''\nmulti-line literal'''", "'''\r\nmulti-line literal, CRLF'''", '"""\nbasic \\\n   joined"""',
+                  "'''CRLF\r\ninside literal'''", '"""CRLF\r\ninside basic \\\r\n  joined"""',
+                  "'''ends in quotes'''''", '"""ends in "quotes"""""', "'C:\\literal\\path'",
+                  '["first in array", {inline = "second in table"}]', '"""\n  keeps \\t "spaces" """']
+        for value in values:
+            wanted = [text for text in strings(tomllib.loads(f"_x_ = {value}")["_x_"]) if len(text) >= 8]
+            self.assertTrue(wanted, value)
+            for key in ("a.b", 'a."my gw".c', " a . 'x y' . c "):
+                override = f"{key}={value}"
+                found = backends.secret_values(["-c", override])
+                for text in wanted:
+                    self.assertIn(text, found, override)
+                    self.assertEqual(backends.redact(f"rejected {text} here", found), "rejected [hidden] here",
+                                     override)
+
     def test_a_message_that_is_only_a_cut_piece_of_a_pinned_value_is_hidden(self):
         """The whole 500-character diagnostic was a prefix of a long pinned value (second re-review of 0.12.0)."""
         token, block = "", "seed"
@@ -705,6 +760,29 @@ class FailureKindTest(ScriptedCLITestCase):
                                                "seconds")), "exit": 1}, CODEX_OK, version="codex-cli 0.172.0")
         self.assertEqual(self.backend("codex", retries=1).complete("x"), "OK")  # a generic quota: retried
         self.assertEqual(len(self.calls()), 2)
+
+    def test_a_short_window_429_is_retried_however_it_names_its_quota_or_limit(self):
+        """Third re-review of 0.12.0: generic quota or limit wording made these billing or a usage limit."""
+        for message in ("HTTP 429: Your rate limit will reset in 12 seconds.",
+                        "HTTP 429: You've hit your requests per minute limit. Retry after 2 seconds.",
+                        "HTTP 429: You exceeded your current quota for tokens per minute. Retry after 2 seconds."):
+            self.record.write_text("", encoding="utf-8")
+            self.plan({"stdout": lines(turn_failed(message)), "exit": 1}, CODEX_OK, version="codex-cli 0.172.0")
+            self.assertEqual(self.backend("codex", retries=1).complete("x"), "OK", message)
+            self.assertEqual(len(self.calls()), 2, message)
+        self.record.write_text("", encoding="utf-8")  # without a short window, the generic quota is billing
+        self.plan({"stdout": lines(turn_failed("You exceeded your current quota.")), "exit": 1}, CODEX_OK,
+                  version="codex-cli 0.172.0")
+        with self.assertRaises(BackendError) as caught:
+            self.backend("codex", retries=1).complete("x")
+        self.assertEqual(caught.exception.kind, "billing")
+        self.assertEqual(len(self.calls()), 1)
+        self.record.write_text("", encoding="utf-8")  # a named plan limit, whatever the hint
+        self.plan({"stdout": lines(turn_failed("You've hit your 5-hour limit. Retry after 2 seconds.")), "exit": 1},
+                  CODEX_OK, version="codex-cli 0.172.0")
+        with self.assertRaises(UsageLimitReached):
+            self.backend("codex", retries=1).complete("x")
+        self.assertEqual(len(self.calls()), 1)
 
     def test_a_failed_result_with_a_malformed_flag_is_never_the_answer(self):
         """Second re-review of 0.12.0: complete() returned "Not logged in" as the model's answer."""

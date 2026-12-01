@@ -62,16 +62,26 @@ CODEX_BILLING = (
     "Your API organization has reached its spend limit.",
     "Quota exceeded. Check your plan and billing details.",
     "Workspace out of credits. Retry after 2 seconds.",  # a retry hint never outweighs explicit billing
+    "You exceeded your current quota, please check your plan and billing details. Retry after 2 seconds.",
+    "You exceeded your current quota.",  # generic quota wording without a short window
 )
 # ... and wording that waiting fixes: the plan's usage limit (stop, resume after the reset) or a short 429
 CODEX_USAGE = ("You’ve hit your usage limit. Try again at 4:26 AM.",
                "You’ve hit your usage limit for gpt-x. Switch to another model now, or try again at 4:26 AM.",
-               "You've hit your usage limit. Try again in 30 seconds.")  # a named plan limit, whatever the hint
+               "You've hit your usage limit. Try again in 30 seconds.",  # a named plan limit, whatever the hint
+               "You've hit your 5-hour limit. Retry after 2 seconds.",
+               "Your limit will reset at 5:10 AM.", "You've hit your limit · resets 3pm")  # generic, no short window
 CODEX_TRANSIENT = {"429 rate limit reached": "rate_limit", "rate limit exceeded: slow down": "rate_limit",
                    # a quota over a short window passes in seconds: never billing, never a usage limit
                    "HTTP 429: quota exceeded for tokens per minute. Retry after 2 seconds": "rate_limit",
                    "429 rate limit reached. Resets in 12 seconds": "rate_limit",
                    "You've hit your rate limit. Please try again in 1.5s.": "rate_limit",
+                   # generic quota or limit wording that names a short window (third re-review of 0.12.0)
+                   "HTTP 429: Your rate limit will reset in 12 seconds.": "rate_limit",
+                   "HTTP 429: You've hit your requests per minute limit. Retry after 2 seconds.": "rate_limit",
+                   "HTTP 429: You've hit your requests per hour limit. Retry after 2 seconds.": "rate_limit",
+                   "HTTP 429: You exceeded your current quota for tokens per minute. Retry after 2 seconds.":
+                       "rate_limit",
                    "exceeded retry limit, last status: 429 Too Many Requests": "rate_limit",
                    "Selected model is at capacity. Please try a different model.": "overloaded",
                    "We’re currently experiencing high demand, which may cause temporary errors.": "overloaded"}

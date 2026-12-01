@@ -85,9 +85,18 @@ _REASONS = frozenset({"expired", "invalid", "missing", "required", "revoked", "m
                       "unauthorized", "incorrect", "unknown", "empty", "none", "null", "undefined", "unset",
                       "absent", "not", "failed", "refused", "wrong", "bad", "disabled", "unsupported",
                       "bearer", "basic", "digest"})  # a scheme with nothing after it
-# the parts of a pinned TOML override (codex -c key="value") a CLI echoes after parsing it
-_ASSIGNMENT = re.compile(r"^[\w.\-\"']+\s*=\s*(.+)$", re.DOTALL)
-_QUOTED = re.compile(r"\"((?:[^\"\\]|\\.)*)\"|'([^']*)'")
+# a pinned TOML override (codex -c key="value"): a dotted key of bare, "basic" and 'literal' parts, then =
+_TOML_PART = r"(?:[\w-]+|\"(?:[^\"\\\n]|\\.)*\"|'[^'\n]*')"
+_TOML_KEY = re.compile(rf"\s*{_TOML_PART}(?:\s*\.\s*{_TOML_PART})*\s*=")
+# the four TOML strings (multi-line basic, multi-line literal, basic, literal) as TOML 1.0 reads them:
+# a multi-line string may end in one or two of its own quotes
+_TOML_STRING = re.compile(r'"""((?:[^"\\]|\\.|"(?!""))*)("{3,5})'
+                          r"|'''((?:[^']|'(?!''))*)('{3,5})"
+                          r'|"((?:[^"\\\n]|\\.)*)"'
+                          r"|'([^'\n]*)'", re.DOTALL)
+_TOML_ESCAPE = re.compile(r'\\(?:([btnfre"\\])|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|x([0-9A-Fa-f]{2})'
+                          r'|[ \t]*\r?\n\s*)')  # the last: a line-ending backslash (multi-line only)
+_TOML_ESCAPED = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", "e": "\x1b", '"': '"', "\\": "\\"}
 _SCHEME = re.compile(r"(?:bearer|basic|token|digest)\s+(\S+)", re.IGNORECASE)  # "Bearer <credential>"
 _ENDPOINT = re.compile(r"https?://[\w.\-]+(?::\d+)?/?")  # a bare host (and port): where, not who
 
@@ -117,19 +126,49 @@ def _parts(value: str) -> list[str]:
     found = [value]
     with contextlib.suppress(ValueError):
         found += _json_strings(json.loads(value))
-    assignment = _ASSIGNMENT.match(value)
-    if assignment:
-        found.append(assignment.group(1).strip())
-        for match in _QUOTED.finditer(assignment.group(1)):
-            basic, literal = match.groups()
-            if literal is not None:
-                found.append(literal)
-            else:
-                try:
-                    found.append(json.loads(f'"{basic}"'))  # a TOML basic string escapes like JSON
-                except ValueError:
-                    found.append(basic)
+    key = _TOML_KEY.match(value)
+    if key:
+        said = value[key.end():].strip()
+        found += [said, said.strip("\"'"), *_toml_strings(said)]  # codex keeps an unparsable value unquoted
     return found + [m.group(1) for text in found for m in [_SCHEME.match(text)] if m]
+
+
+def _toml_strings(text: str) -> list[str]:
+    """The strings in the TOML value `text` as a TOML parser reads them, and as they were written."""
+    found = []
+    for match in _TOML_STRING.finditer(text):
+        multi_basic, basic_end, multi_literal, literal_end, basic, literal = match.groups()
+        if multi_basic is not None:
+            written = multi_basic + basic_end[3:]
+            found += [written, _toml_unescape(_multi_line(written))]
+        elif multi_literal is not None:
+            written = multi_literal + literal_end[3:]
+            found += [written, _multi_line(written)]
+        elif basic is not None:
+            found += [basic, _toml_unescape(basic)]
+        else:
+            found.append(literal)
+    return found
+
+
+def _multi_line(text: str) -> str:
+    """A multi-line TOML string as read: CRLF is a newline, and a newline right after the quotes goes."""
+    return text.replace("\r\n", "\n").removeprefix("\n")
+
+
+def _toml_unescape(text: str) -> str:
+    def one(match: re.Match) -> str:
+        name, *codes = match.groups()
+        if name:
+            return _TOML_ESCAPED[name]
+        code = next((c for c in codes if c), None)
+        if code is None:
+            return ""  # a line-ending backslash joins the lines
+        try:
+            return chr(int(code, 16))
+        except ValueError:  # beyond U+10FFFF: not TOML, so keep it as written
+            return match.group(0)
+    return _TOML_ESCAPE.sub(one, text)
 
 
 def _json_strings(data: Any) -> list[str]:
