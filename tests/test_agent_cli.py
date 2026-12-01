@@ -66,6 +66,10 @@ CODEX_BILLING = (
 CODEX_USAGE = ("You’ve hit your usage limit. Try again at 4:26 AM.",
                "You’ve hit your usage limit for gpt-x. Switch to another model now, or try again at 4:26 AM.")
 CODEX_TRANSIENT = {"429 rate limit reached": "rate_limit", "rate limit exceeded: slow down": "rate_limit",
+                   # a quota over a short window passes in seconds: never billing, never a usage limit
+                   "HTTP 429: quota exceeded for tokens per minute. Retry after 2 seconds": "rate_limit",
+                   "429 rate limit reached. Resets in 12 seconds": "rate_limit",
+                   "You've hit your rate limit. Please try again in 1.5s.": "rate_limit",
                    "exceeded retry limit, last status: 429 Too Many Requests": "rate_limit",
                    "Selected model is at capacity. Please try a different model.": "overloaded",
                    "We’re currently experiencing high demand, which may cause temporary errors.": "overloaded"}
@@ -157,7 +161,10 @@ class ArgumentsTest(unittest.TestCase):
 
     def test_a_cost_cap_is_rounded_down_and_never_exceeds_what_is_left(self):
         for usd, expected in ((1.239, "1.23"), (0.29, "0.29"), (0.999999, "0.99"), (0.01, "0.01"), (5, "5.00"),
-                              (0.0099, None), (0.004, None), (0, None)):
+                              (0.0099, None), (0.004, None), (0, None),
+                              # just below and above a cent: rounding to six places must not cross it
+                              (0.009999999, None), (0.010000001, "0.01"), (0.019999999, "0.01"),
+                              (0.020000001, "0.02"), (0.07, "0.07"), (2.999999999, "2.99")):
             self.assertEqual(agent_cli.cost_cap(usd), expected, usd)
             if expected:
                 self.assertLessEqual(float(expected), usd)
@@ -247,6 +254,19 @@ class ParseClaudeTest(unittest.TestCase):
         self.assertTrue(out.error.retryable)
         error = classify(None, ["rate_limit"], None, ["error_max_budget_usd"])
         self.assertEqual(error.kind, "unknown")
+        # a flag written as a string is not true, and 1e999 (infinity in JSON) is no count or cost
+        out = parse_output("claude", "complete", '{"type": "result", "is_error": "false", "result": "OK"}')
+        self.assertEqual((out.error, out.text), (None, "OK"))
+        out = parse_output("claude", "agent", '{"type": "result", "is_error": false, "result": "OK", '
+                                              '"total_cost_usd": 1e999, "usage": {"input_tokens": 1e999, '
+                                              '"output_tokens": 3}, "api_error_status": 1e999}')
+        self.assertEqual((out.error, out.usage.input_tokens, out.usage.output_tokens, out.usage.cost_usd),
+                         (None, 0, 3, None))
+        failed = parse_output("claude", "agent", '{"type": "result", "is_error": true, "result": "x", '
+                                                 '"api_error_status": 1e999, "usage": {"input_tokens": 1e999}}')
+        self.assertTrue(failed.error.retryable)
+        codex = lines([{"type": "turn.completed", "usage": {"input_tokens": 1e999, "output_tokens": 2}}])
+        self.assertEqual(parse_output("codex", "agent", codex).usage.input_tokens, 0)
 
     def test_the_cost_cap_of_one_call(self):
         capped = {"type": "result", "subtype": "error_max_budget_usd", "is_error": False, "total_cost_usd": 1.02}

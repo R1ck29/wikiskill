@@ -61,7 +61,8 @@ def json_lines(stdout: str) -> list[dict]:
 
 
 def _number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    """A finite JSON number (`1e999` reads as infinity and NaN as itself: no count or cost is either)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) < float("inf")
 
 
 def _int(data: Any, key: str) -> int:
@@ -130,7 +131,7 @@ def _parse_claude(mode: str, stdout: str) -> Outcome:
     text = result.get("result")
     subtype = _str(result.get("subtype"))
     error = None
-    failed = result.get("is_error") or subtype.startswith("error_max_budget")
+    failed = result.get("is_error") is True or subtype.startswith("error_max_budget")  # not "false" (a string)
     if failed or (mode == "complete" and not isinstance(text, str)):  # API / quota / auth failures
         api = next((a for a in map(_api_error, reversed(events)) if a), None)
         errors = result.get("errors")  # error_during_execution and the other error_* results

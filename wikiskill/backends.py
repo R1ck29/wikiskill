@@ -24,6 +24,7 @@ runs the processes and owns the policy: config files, retries, budgets, which fa
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import re
@@ -70,6 +71,60 @@ _ADVICE = {
                    "section 3)",
     "bad_model": "choose a model this `{cli}` can use with --model",
 }
+
+
+HIDDEN = "[hidden]"  # what error messages show instead of a value that may be a secret
+_SECRET_MIN = 8  # shorter pinned values are words like "acceptEdits" (or too short to be a key)
+# secrets any CLI or wrapper may echo, also ones that never were arguments (an env var, a header)
+_SECRET_FIELD = re.compile(r"((?:token|secret|password|passwd|api[_-]?key|authorization|credentials?)"
+                           r"[\\\"']*\s*[:=]\s*[\\\"']*)(?:bearer\s+)?[^\s\\\"',}]+", re.IGNORECASE)
+_SECRET_SHAPE = re.compile(r"\b(?:sk|pk|rk)-[\w-]{8,}|\bbearer\s+[\w.~+/-]{8,}=*", re.IGNORECASE)
+
+
+def secret_values(args: list[str]) -> tuple[str, ...]:
+    """What of `args` (arguments a config pins) an error message may not show, longest first.
+
+    Every value of 8 characters or more (not the option names, not the words of the automatic arguments),
+    the strings inside a JSON value (claude's --settings holds env vars), and their JSON-escaped forms."""
+    safe = {arg for kind in agent_cli.KINDS for mode in agent_cli.MODES
+            for info in (agent_cli.unknown(kind), agent_cli.CliInfo(kind, (999,)))
+            for arg in agent_cli.base_args(kind, mode, info)}
+    values: set[str] = set()
+    for arg in args:
+        value = arg.split("=", 1)[1] if arg.startswith("-") and "=" in arg else "" if arg.startswith("-") else arg
+        if len(value) < _SECRET_MIN or value in safe:
+            continue
+        found = [value]
+        with contextlib.suppress(ValueError):
+            found += _json_strings(json.loads(value))
+        values.update(v for text in found if len(text) >= _SECRET_MIN
+                      for v in (text, json.dumps(text)[1:-1], repr(text)[1:-1]))
+    return tuple(sorted(values, key=len, reverse=True))
+
+
+def _json_strings(data: Any) -> list[str]:
+    if isinstance(data, str):
+        return [data]
+    items = data.values() if isinstance(data, dict) else data if isinstance(data, list) else ()
+    return [text for item in items for text in _json_strings(item)]
+
+
+def redact(text: str, values: tuple[str, ...] = ()) -> str:
+    """`text` (what a CLI said) with `values` and anything shaped like a secret replaced by HIDDEN.
+
+    agent_cli cuts long messages, so a value may also be cut at either end of `text`: that part goes too."""
+    for value in values:
+        text = text.replace(value, HIDDEN)
+        for size in range(min(len(value), len(text)) - 1, 3, -1):
+            if text.endswith(value[:size]):
+                text = text[:-size] + HIDDEN
+                break
+        for size in range(min(len(value), len(text)) - 1, 3, -1):
+            if text.startswith(value[-size:]):
+                text = HIDDEN + text[size:]
+                break
+    text = _SECRET_FIELD.sub(lambda m: m.group(1) + HIDDEN, text)
+    return _SECRET_SHAPE.sub(HIDDEN, text)
 
 
 class BackendError(RuntimeError):
@@ -254,6 +309,12 @@ def load_backend_config(kind: str, model: str | None = None,
         unknown = set(overrides) - (set(BackendConfig.__dataclass_fields__) - {"pinned"})
         if unknown:
             raise ConfigError(f"unknown keys in backend config: {sorted(unknown)}")
+        for key in (f"{mode}_args" for mode in agent_cli.MODES):
+            # written means pinned: null would silently pick the automatic arguments (bypassPermissions)
+            if key in overrides and not isinstance(overrides[key], list):  # the value is not shown: a secret?
+                found = "null" if overrides[key] is None else f"a {type(overrides[key]).__name__}"
+                raise ConfigError(f"{key} in a backend config must be a list of arguments, not {found}; "
+                                  "leave the key out for the arguments chosen for the CLI version")
         values.update(overrides)
     values["kind"] = kind
     if model:
@@ -273,6 +334,8 @@ class CLIBackend:
         self.budget = budget
         self.cli: CliInfo = agent_cli.unknown(config.kind)  # the version, once detect() has looked
         self._detected = False
+        # a wrapper may echo its arguments when it fails: no pinned value goes on into an error or a log
+        self._secrets = secret_values([arg for mode in sorted(config.pinned) for arg in getattr(config, f"{mode}_args")])
 
     @property
     def name(self) -> str:
@@ -403,12 +466,13 @@ class CLIBackend:
             self.budget.add(None)
 
     def _fail(self, error: agent_cli.CallError, returncode: int | None = None) -> None:
-        """Raise the exception for a failure the CLI reported."""
+        """Raise the exception for a failure the CLI reported (what it said, with echoed secrets hidden)."""
         cli = self.config.command
-        message = (f"{cli} exited {returncode}: {error.message}" if returncode is not None
-                   else f"{self.config.kind} error: {error.message}")
+        said = redact(error.message, self._secrets)
+        message = (f"{cli} exited {returncode}: {said}" if returncode is not None
+                   else f"{self.config.kind} error: {said}")
         if error.kind == "usage_limit":
-            raise UsageLimitReached(f"the usage limit of `{cli}` is reached ({error.message})")
+            raise UsageLimitReached(f"the usage limit of `{cli}` is reached ({said})")
         if error.kind == "cost_cap":
             raise BudgetExceeded(f"one call used up what was left of {self.budget.label if self.budget else 'the budget'}")
         raise BackendError(_with_advice(message, error.kind, cli), error.kind)

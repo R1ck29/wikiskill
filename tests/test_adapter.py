@@ -235,9 +235,41 @@ class DetectTest(ScriptedCLITestCase):
             backend.complete("x")
         self.assertIn("less than $0.01 is left", str(caught.exception))
         self.assertEqual(len(self.calls()), 1)
+        # just below and above one cent: 0.12.0 launched the first with --max-budget-usd 0.01
+        below = self.backend(budget=Budget(self.root / "below.json", 0.009999999))
+        below.detect()
+        with self.assertRaises(BudgetExceeded):
+            below.complete("x")
+        self.assertEqual(len(self.calls()), 1)
+        above = self.backend(budget=Budget(self.root / "above.json", 0.019999999))
+        above.detect()
+        above.complete("x")
+        self.assertEqual(self.calls()[-1][-2:], ["--max-budget-usd", "0.01"])
 
 
 class PinnedConfigTest(ScriptedCLITestCase):
+    def test_an_argument_key_in_a_config_file_must_hold_a_list(self):
+        """null would silently mean the automatic arguments, with bypassPermissions; left out, it does."""
+        self.plan(OK)
+        path = self.root / "backend.json"
+        secret = "--settings {\"env\": {\"ANTHROPIC_AUTH_TOKEN\": \"sk-DO-NOT-PRINT\"}}"
+        for value, found in ((None, "not null"), (secret, "not a str"), ({"a": 1}, "not a dict")):
+            path.write_text(json.dumps({"claude": {"agent_args": value}}), encoding="utf-8")
+            with self.assertRaises(ConfigError) as caught:
+                make_backend("claude", config_path=path)
+            self.assertIn(f"agent_args in a backend config must be a list of arguments, {found}", str(caught.exception))
+            self.assertNotIn("sk-DO-NOT-PRINT", str(caught.exception))
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = cli.main(["check", "--no-call", "--backend-config", str(path)])
+            self.assertEqual(code, cli.EXIT_CONFIG)
+            self.assertNotIn("bypassPermissions", out.getvalue())
+        path.write_text(json.dumps({"claude": {"timeout": 60}}), encoding="utf-8")  # left out: chosen per version
+        self.assertEqual(make_backend("claude", config_path=path).config.pinned, frozenset())
+        self.assertEqual(BackendConfig("claude", "claude", agent_args=None).pinned, frozenset())  # Python: omitted
+        path.write_text(json.dumps({"claude": {"agent_args": []}}), encoding="utf-8")  # a list, even empty: pinned
+        self.assertEqual(make_backend("claude", config_path=path).config.pinned, frozenset({"agent"}))
+
     def test_arguments_written_in_a_config_file_are_used_as_written(self):
         self.plan(OK)
         budget = Budget(self.root / "spend.json", 1.0)
@@ -337,6 +369,62 @@ class FailureKindTest(ScriptedCLITestCase):
         self.assertIn("unknown option '--no-session-persistence'", str(caught.exception))
         self.assertEqual(len(self.calls()), 1)  # 0.12.0 before this fix: `incomplete`, 3 calls
 
+    def test_a_pinned_secret_a_wrapper_echoes_on_stderr_is_never_shown(self):
+        """Regression of 0.12.0: the stderr fallback forwarded a wrapper's echo of --settings to `check`."""
+        token = "sk-gateway-DUMMY-0123456789"
+        settings = json.dumps({"env": {"ANTHROPIC_AUTH_TOKEN": token, "ANTHROPIC_BASE_URL": "https://gw.example"}})
+        complete_args = list(backends.DEFAULTS["claude"]["complete_args"]) + ["--settings", settings]
+        path = self.root / "backend.json"
+        path.write_text(json.dumps({"claude": {"retry_wait": 0, "retries": 1, "complete_args": complete_args}}),
+                        encoding="utf-8")
+        echoes = {  # an option it rejects (stops), something it does not explain (retried), its argv as JSON
+            "bad_option": f"error: unknown option '--settings' (given {settings})\n",
+            "unknown": f"wrapper: claude failed; ran: claude -p --settings {settings}\n",
+            "escaped": f"wrapper: argv={json.dumps(['--settings', settings])} ANTHROPIC_AUTH_TOKEN={token}\n",
+        }
+        for name, stderr in echoes.items():
+            self.record.write_text("", encoding="utf-8")
+            self.plan({"stdout": "Welcome to the company wrapper v3\n", "stderr": stderr, "exit": 1})
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                    self.assertLogs("wikiskill.backends", "DEBUG") as logs:
+                backends.log.debug("start")  # assertLogs needs one record when nothing is retried
+                code = cli.main(["check", "--backend-config", str(path)])
+            shown = out.getvalue() + err.getvalue() + "\n".join(logs.output)
+            self.assertEqual(code, cli.EXIT_ERROR, name)
+            self.assertNotIn(token, shown, name)
+            self.assertNotIn("DUMMY-0123", shown, name)
+            self.assertIn("[hidden]", err.getvalue(), name)
+            self.assertIn("--settings", err.getvalue(), name)  # the safe part of the diagnostic stays
+            self.assertEqual(len(self.calls()), 1 if name == "bad_option" else 2, name)  # the kind is kept
+        self.plan({"stdout": "", "stderr": echoes["bad_option"], "exit": 1})
+        backend = make_backend("claude", config_path=path)
+        with self.assertRaises(BackendError) as caught:
+            backend.complete("x")
+        self.assertEqual(caught.exception.kind, "bad_option")
+        self.assertNotIn(token, str(caught.exception))
+
+    def test_redacting_keeps_ordinary_diagnostics_readable(self):
+        values = backends.secret_values(DOC_AGENT_ARGS + ["--settings={\"apiKeyHelper\": \"/opt/get-key.sh\"}"])
+        self.assertIn("/opt/get-key.sh", values)
+        self.assertNotIn("--settings", values)
+        self.assertNotIn("stream-json", values)  # a word of the automatic arguments
+        for said in ("Invalid API key · Please run /login", "OAuth token has expired", "error: unknown option "
+                     "'--safe-mode'", "API Error: 429 rate limit; input_tokens: 5", "5-hour limit reached ∙ resets 11am"):
+            self.assertEqual(backends.redact(said, values), said)
+        self.assertEqual(backends.redact("ANTHROPIC_API_KEY=abc123456789 failed"), "ANTHROPIC_API_KEY=[hidden] failed")
+        self.assertEqual(backends.redact("header Authorization: Bearer abcdefghijk"), "header Authorization: [hidden]")
+        self.assertEqual(backends.redact("key sk-ant-api03-abcdefgh"), "key [hidden]")
+        # cut by a message limit at either end, or written as repr() writes it
+        self.assertEqual(backends.redact("non-JSON output: 'Welcome abcdefghijkl", ("abcdefghijklmnop",)),
+                         "non-JSON output: 'Welcome [hidden]")
+        self.assertEqual(backends.redact("ijklmnop' for '--settings'", ("abcdefghijklmnop",)),
+                         "[hidden]' for '--settings'")
+        leaf = "it's \"x\" abcdefgh"  # both quotes: repr() escapes one of them
+        values = backends.secret_values(["--settings", json.dumps({"a": leaf})])
+        self.assertEqual(backends.redact(f"claude returned non-JSON output: {leaf!r}", values),
+                         "claude returned non-JSON output: '[hidden]'")
+
     def test_a_failure_the_output_names_comes_before_stderr(self):
         mixed = {"stdout": json.dumps(CLAUDE_AUTH_RESULT), "stderr": "error: unknown option '--x'\n", "exit": 1}
         self.plan(mixed)
@@ -418,6 +506,29 @@ class FailureKindTest(ScriptedCLITestCase):
             run_tasks(Agent(), suite, tasks, [], self.root / "stage", workers=2)
         self.assertEqual(caught.exception.kind, "auth")  # the first failure, not what it caused elsewhere
         self.assertEqual(sorted(started), ["t0", "t1"])  # 0.12.0 before this fix started all six here
+
+    def test_the_cli_gate_closes_before_other_workers_can_see_the_stop(self):
+        """Else a worker past its own check could start a CLI between the two signals (review of 0.12.0)."""
+        (self.root / "files").mkdir()
+        suite = Suite("s", self.root, "d", "{skill_section}", {"type": "exact"}, 1.0, False, self.root / "t",
+                      self.root / "files", ())
+        seen = []
+
+        class Agent:
+            name = "scripted"
+
+            def run_agent(self, prompt, system, cwd):
+                raise BackendError("Not logged in", "auth")
+
+        def refuse(real=backends.refuse_new_runs):
+            seen.append(sys._getframe(1).f_locals["stop"].is_set())  # the worker's stop, as siblings see it
+            real()
+
+        with mock.patch("wikiskill.rollout.refuse_new_runs", refuse), self.assertRaises(BackendError):
+            run_tasks(Agent(), suite, [Task("t0", "train", "q", answer="1")], [], self.root / "stage", workers=1)
+        self.assertEqual(seen, [False])
+        with self.assertRaises(backends.StoppedError):  # and the gate is closed
+            backends.run_process([sys.executable, "-c", "pass"], "", self.root, 10)
 
     def test_a_usage_limit_stops_like_a_spent_budget_and_is_not_counted(self):
         self.plan({"stdout": lines(CODEX_LIMIT_STREAM), "exit": 1}, version="codex-cli 0.169.0")

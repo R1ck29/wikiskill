@@ -118,7 +118,7 @@ python -m wikiskill evolve my-suite --workspace workspaces/my --backend-config b
 |---|---|---|
 | `command` | `claude` / `codex` | 実行するコマンド（フルパス可） |
 | `model_flag` | `--model` / `-m` | モデル指定に使う引数名 |
-| `complete_args` / `agent_args` | 2 章の表 | 引数の一覧（置き換え）。書いた側には版による調整も 1 回ごとの上限も付かず、`check` にも表示しない（秘密を含み得るため） |
+| `complete_args` / `agent_args` | 2 章の表 | 引数の一覧（置き換え。配列で書き、`null` などは設定エラー。版に合わせるならキーごと書かない）。書いた側には版による調整も 1 回ごとの上限も付かず、`check` にも表示しない。CLI が失敗時にその値を出力し返しても、エラー表示とログでは `[hidden]` にする（秘密を含み得るため） |
 | `timeout` | 1800 | 1 回の呼び出しの制限秒数。超えると CLI とその子プロセスをまとめて停止 |
 | `retries` | 2 | CLI が失敗したときの再試行回数（0 以上の整数） |
 | `retry_wait` | 10 | 再試行までの待ち秒数（n 回目は n 倍） |

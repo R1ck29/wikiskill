@@ -90,6 +90,8 @@ def unsupported(info: CliInfo) -> str | None:
 def cost_cap(usd: float) -> str | None:
     """`usd` as --max-budget-usd takes it, rounded down so it never exceeds `usd`; None below the minimum."""
     cents = int(round(usd * 100, 6) // 1)  # round first: 0.29 * 100 is 28.999999999999996
+    if cents / 100 > usd:  # ... which may round up across a cent: 0.009999999 must not become 0.01
+        cents -= 1
     return f"{cents / 100:.2f}" if cents >= MIN_COST_CAP_USD * 100 else None
 
 
