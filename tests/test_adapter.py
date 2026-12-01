@@ -473,6 +473,10 @@ class FailureKindTest(ScriptedCLITestCase):
             r'model_providers.gw.experimental_bearer_token="GW-fake-\U00000072eview-0789"': "GW-fake-review-0789",
             'model_providers."my gw".experimental_bearer_token="GW-fake-spaced-0789"': "GW-fake-spaced-0789",
             "model_providers.gw.query_params.key='''\nGW-fake-multiline-0789'''": "GW-fake-multiline-0789",
+            # fourth re-review: quotes in a comment are not string delimiters, so the element stays collected
+            'mcp_servers.gw.args=[\n # triple quote (\"\"\") and double quote (\") examples\n'
+            ' "gw-DUMMY-comment-0123456789",\n # triple quote (\"\"\") and double quote (\") examples\n]':
+                "gw-DUMMY-comment-0123456789",
         }
         complete_args = list(backends.DEFAULTS["codex"]["complete_args"])
         for override in overrides:
@@ -491,7 +495,7 @@ class FailureKindTest(ScriptedCLITestCase):
             self.assertEqual(len(retried), 1, parsed)
             self.assertIn("unexpected value [hidden] (expected a table)", retried[0])
             self.assertIn("unexpected value [hidden] (expected a table)", err)
-            for piece in (parsed, parsed[3:], "fake-review", "fake-spaced", "fake-multiline"):
+            for piece in (parsed, parsed[3:], "fake-review", "fake-spaced", "fake-multiline", "DUMMY-comment"):
                 self.assertNotIn(piece, shown, parsed)
 
     @unittest.skipUnless(tomllib, "tomllib arrived in Python 3.11")
@@ -504,7 +508,12 @@ class FailureKindTest(ScriptedCLITestCase):
                   "'''\nmulti-line literal'''", "'''\r\nmulti-line literal, CRLF'''", '"""\nbasic \\\n   joined"""',
                   "'''CRLF\r\ninside literal'''", '"""CRLF\r\ninside basic \\\r\n  joined"""',
                   "'''ends in quotes'''''", '"""ends in "quotes"""""', "'C:\\literal\\path'",
-                  '["first in array", {inline = "second in table"}]', '"""\n  keeps \\t "spaces" """']
+                  '["first in array", {inline = "second in table"}]', '"""\n  keeps \\t "spaces" """',
+                  # comments outside strings: their quotes delimit nothing; a # inside a string is no comment
+                  '[\n # triple quote (\"\"\") and double quote (\") examples\n "gw-DUMMY-comment-0123456789",\n'
+                  ' # triple quote (\"\"\") and double quote (\") examples\n]',
+                  "[ # it's '''here\n 'between comments', # and \"\"\"there\n \"after the comments\" ]",
+                  '"has # inside a string"', "'''# not a comment\n'''"]
         for value in values:
             wanted = [text for text in strings(tomllib.loads(f"_x_ = {value}")["_x_"]) if len(text) >= 8]
             self.assertTrue(wanted, value)
@@ -728,6 +737,25 @@ class FailureKindTest(ScriptedCLITestCase):
         with self.assertRaises(UsageLimitReached):
             self.backend(retries=2, retry_wait=30).complete("x")
         self.assertEqual(len(self.calls()), 1)
+
+    def test_a_named_claude_session_limit_pauses_whatever_rate_limit_metadata_follows_it(self):
+        """Fourth re-review of 0.12.0: `rate_limit` in the metadata made the session limit a retried 429."""
+        for message in ("You've hit your session limit · resets 1pm (Europe/Berlin) (error type rate_limit, "
+                        "HTTP 429, request id req_011CDUMMY)",
+                        "You've hit your Opus limit · resets 1pm (Europe/Berlin) (error type rate_limit, HTTP 429)"):
+            self.record.write_text("", encoding="utf-8")
+            failed = {"type": "result", "subtype": "error_during_execution", "is_error": True,
+                      "result": message, "api_error_status": 429}
+            events = [{"type": "assistant", "error": "rate_limit", "message": {"content": []}}, failed]
+            self.plan({"stdout": json.dumps(failed), "exit": 1}, OK)
+            with self.assertRaises(UsageLimitReached):  # `improve` pauses
+                self.backend(retries=1).complete("x")
+            self.assertEqual(len(self.calls()), 1, message)
+            self.record.write_text("", encoding="utf-8")
+            self.plan({"stdout": lines(events), "exit": 1}, OK)
+            with self.assertRaises(UsageLimitReached):
+                self.backend(retries=1).run_agent("task", None, self.workdir)
+            self.assertEqual(len(self.calls()), 1, message)
 
     def test_a_short_rate_limit_is_retried(self):
         busy = dict(CLAUDE_AUTH_RESULT, result="API Error: 429 Too many requests", api_error_status=429)

@@ -89,11 +89,13 @@ _REASONS = frozenset({"expired", "invalid", "missing", "required", "revoked", "m
 _TOML_PART = r"(?:[\w-]+|\"(?:[^\"\\\n]|\\.)*\"|'[^'\n]*')"
 _TOML_KEY = re.compile(rf"\s*{_TOML_PART}(?:\s*\.\s*{_TOML_PART})*\s*=")
 # the four TOML strings (multi-line basic, multi-line literal, basic, literal) as TOML 1.0 reads them:
-# a multi-line string may end in one or two of its own quotes
+# a multi-line string may end in one or two of its own quotes; a comment outside a string is skipped
+# whole, so its quotes delimit nothing
 _TOML_STRING = re.compile(r'"""((?:[^"\\]|\\.|"(?!""))*)("{3,5})'
                           r"|'''((?:[^']|'(?!''))*)('{3,5})"
                           r'|"((?:[^"\\\n]|\\.)*)"'
-                          r"|'([^'\n]*)'", re.DOTALL)
+                          r"|'([^'\n]*)'"
+                          r"|#[^\n]*", re.DOTALL)
 _TOML_ESCAPE = re.compile(r'\\(?:([btnfre"\\])|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|x([0-9A-Fa-f]{2})'
                           r'|[ \t]*\r?\n\s*)')  # the last: a line-ending backslash (multi-line only)
 _TOML_ESCAPED = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", "e": "\x1b", '"': '"', "\\": "\\"}
@@ -146,7 +148,7 @@ def _toml_strings(text: str) -> list[str]:
             found += [written, _multi_line(written)]
         elif basic is not None:
             found += [basic, _toml_unescape(basic)]
-        else:
+        elif literal is not None:
             found.append(literal)
     return found
 

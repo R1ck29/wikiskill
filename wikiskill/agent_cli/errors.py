@@ -19,7 +19,8 @@ Structured fields decide first, the wording second - except for usage limits and
 arrive as HTTP 429 with the category `rate_limit` (measured: "You've hit your 5-hour limit · resets
 5:10am"), so their wording is checked before everything else. Only wording about the plan's limit is a
 usage limit; a bare "rate limit reached" is a short-term 429 and is retried. Explicit spend wording ("out of
-credits") and a named plan limit ("usage limit", "5-hour limit") stay fatal whatever retry hint follows them.
+credits") and a named plan limit ("usage limit", "5-hour limit", "session limit") stay fatal whatever retry hint
+or 429 metadata ("error type rate_limit, HTTP 429") follows them.
 Generic wording ("exceeded your current quota", "hit your ... limit", "limit will reset", "limit reached ·
 resets") is billing or a usage limit only without wording about a short window ("rate limit", "per minute",
 "retry after 2 seconds"): "you exceeded your current quota for tokens per minute", "you've hit your requests
@@ -47,8 +48,10 @@ _CATEGORIES = {
 # (OpenAI's insufficient_quota: "You exceeded your current quota, please check your plan and billing details")
 _SPEND = re.compile(r"out of credits|spend (?:cap|limit)|check your plan and billing|insufficient_quota"
                     r"|to use codex with your chatgpt plan", re.IGNORECASE)
-# the plan's limit by name (also Claude Code's "5-hour limit reached ∙ resets 11am"), whatever retry hint follows
-_USAGE_LIMIT = re.compile(r"usage limit|\d+.?hour limit|(?:daily|weekly) limit\b", re.IGNORECASE)
+# the plan's limit by name (also Claude Code's "5-hour limit reached ∙ resets 11am" and "You've hit your session
+# limit · resets 1pm (error type rate_limit, HTTP 429)"), whatever retry hint or 429 metadata follows
+_USAGE_LIMIT = re.compile(r"usage limit|\d+.?hour limit|(?:session|daily|weekly|monthly|opus|sonnet) limit\b",
+                          re.IGNORECASE)
 # a limit that passes in seconds or minutes: generic quota or limit wording with it is a short 429
 _SHORT_WINDOW = re.compile(r"rate.?limit|too many requests|per (?:second|minute)\b"
                            r"|(?:retry after|resets? in|try again in) \d+(?:\.\d+)? ?(?:ms|s|secs?|seconds?)\b",

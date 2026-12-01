@@ -371,6 +371,14 @@ class ClassifyTest(unittest.TestCase):
             (dict(message="429 rate limit reached"), "rate_limit"),
             (dict(message="5-hour limit reached ∙ resets 11am", category="rate_limit", status=429), "usage_limit"),
             (dict(message="Weekly limit reached ∙ resets Oct 9, 10am"), "usage_limit"),
+            # a named plan limit stays one when Claude Code appends its 429 metadata (fourth re-review of 0.12.0)
+            (dict(message="You've hit your session limit · resets 1pm (Europe/Berlin) (error type rate_limit, "
+                          "HTTP 429)", category="rate_limit", status=429), "usage_limit"),
+            (dict(message="Session limit reached ∙ resets 1pm", category="rate_limit", status=429), "usage_limit"),
+            (dict(message="You've reached your Opus limit · resets Oct 9, 10am (error type rate_limit, HTTP 429)",
+                  category="rate_limit", status=429), "usage_limit"),
+            (dict(message="You've hit your monthly limit (error type rate_limit, HTTP 429)", status=429),
+             "usage_limit"),
             (dict(message="rate limit reached", category="rate_limit", status=429), "rate_limit"),
             (dict(message="x", category="billing_error"), "billing"),
             (dict(message="x", subtype="error_max_budget_usd"), "cost_cap"),
