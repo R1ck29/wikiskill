@@ -202,7 +202,7 @@ def parse_output(kind: str, mode: str, stdout: str) -> Outcome          # 例外
 def json_lines(stdout: str) -> list[dict]                               # JSON の行だけを拾う
 def classify(message: str, category: str | None = None, status: int | None = None,
              subtype: str | None = None) -> CallError                    # 出力の中で報告された失敗
-def classify_exit(returncode: int, stderr: str) -> CallError             # 出力が無いまま終了したとき
+def classify_exit(returncode: int, stderr: str) -> CallError             # 0 以外で終了し、出力が失敗を名指ししないとき
 RETRYABLE: frozenset[str]; FATAL: frozenset[str]                         # 下の表の「やり直す」「止める」
 ```
 
@@ -211,13 +211,14 @@ RETRYABLE: frozenset[str]; FATAL: frozenset[str]                         # 下�
 | 種類 | 意味 | やり直す | 実行全体を止める | 見分け方 |
 |---|---|---|---|---|
 | `auth` | 未ログイン・認証切れ | × | ○ | claude: assistant の `error` が `authentication_failed` など、文面 `Not logged in`・`/login`・`Invalid API key`・`OAuth`、状態 401/403。codex: `401`・`Unauthorized`・`login` |
-| `usage_limit` | 契約の利用上限（リセット時刻まで待つしかない） | × | ○ | 文面 `usage limit`・`hit your … limit`・`limit reached`・`resets`（M3・M6）。**状態 429 より先に文面で判定する** |
-| `billing` | 残高不足・請求の問題 | × | ○ | `billing_error`、`Credit balance` |
+| `usage_limit` | 契約の利用上限（リセット時刻まで待つしかない） | × | ○ | 文面 `usage limit`・`hit your … limit`・`limit will reset`（M3・M6）。**状態 429 より先に文面で判定する**。汎用の `limit reached` は一時的な 429（`rate limit reached`）にも当たるので使わない |
+| `billing` | 残高不足・請求の問題・所有者や管理者が設定した支出上限 | × | ○ | `billing_error`、`Credit balance`。codex 0.172.0 の `out of credits`・`spend cap`・`spend limit`・`Quota exceeded`（`codex-rs/protocol/src/error.rs`）。**`usage_limit` より先に判定する** |
 | `cost_cap` | 1 回の費用の上限（`--max-budget-usd`）に達した | × | ○（Budget の上限として扱う） | claude の `subtype` が `error_max_budget_usd` |
-| `bad_option` | CLI が引数を受け付けない（版の違い） | 版を調べ直して 1 回だけ | 直らなければ ○ | 出力が無く、stderr に `unknown option`・`unexpected argument`・`unrecognized` |
+| `bad_option` | CLI が引数を受け付けない（版の違い） | 版を調べ直して 1 回だけ | 直らなければ ○ | 0 以外で終了し、出力が失敗を名指ししていないとき、stderr に `unknown option`・`unexpected argument`・`unrecognized`（標準出力にバナーがあっても stderr を見る） |
+| `old_version` | 版は読めたが、自動の引数に要るもの（`REQUIRED`、claude の `--safe-mode`）が無い | × | ○ | 呼び出し側（`backends.base_args`）が、呼び出す前に付ける |
 | `bad_model` | モデル名が使えない | × | ○ | `model_not_found`、`model is not supported`、`does not exist` |
 | `rate_limit` | 一時的な混雑（429） | ○ | × | 状態 429、`rate_limit`、`Too many requests` |
-| `overloaded` | サーバー側の障害（5xx・529） | ○ | × | `overloaded`、`server_error`、状態 500 以上 |
+| `overloaded` | サーバー側の障害（5xx・529）・モデルの容量不足 | ○ | × | `overloaded`、`server_error`、状態 500 以上、`at capacity`、`high demand` |
 | `incomplete` | 出力が途中で切れた・結果のイベントが無い | ○ | × | 解析結果 |
 | `timeout` | 制限時間を超えた | ○ | × | 呼び出し側（`backends._run`）が付ける |
 | `not_found` | コマンドが PATH に無い | × | ×（`run_agent` は今までどおり `infra_error` で返す） | 呼び出し側が付ける |
@@ -228,8 +229,8 @@ RETRYABLE: frozenset[str]; FATAL: frozenset[str]                         # 下�
 
 | CLI | 機能名 | 最初の版 | 使い方 |
 |---|---|---|---|
-| claude | `safe_mode` | 2.1.169 | 無ければ `--safe-mode` を外す（今は利用者が設定ファイルで外している） |
-| claude | `max_budget_usd` | 2.0.28 | 上限つきの実行で、残りの金額を `--max-budget-usd` に渡す（P4） |
+| claude | `safe_mode` | 2.1.169 | `REQUIRED`。無い版では自動の引数で呼び出さず（`old_version`）、更新か固定の引数を案内する。`--safe-mode` を外すと個人のフック・プラグイン・MCP を読み込んだまま `bypassPermissions` で無人実行することになるため |
+| claude | `max_budget_usd` | 2.0.28 | 上限つきの実行で、残りの金額を 1 セント単位で切り捨てて `--max-budget-usd` に渡す（P4）。0.01 ドル未満なら呼び出す前に `BudgetExceeded`。CLI の見積もりで働くので少し超えうる |
 | claude | `outside_tools` | 版を確認できたとき（表では `(0,)`） | エージェント実行で、作業フォルダの外や実行の後に作用する道具（`CronCreate`・`CronDelete`・`CronList`・`ScheduleWakeup`・`PushNotification`・`SendMessage`・`RemoteTrigger`）を禁止に加える（P5） |
 | claude | `bare_default` | 未定（将来） | `-p` の既定が `--bare` になった版で、打ち消す引数を足す |
 | codex | `ignore_user_config` | 0.169.0 で確認（導入された版は未確認） | 既定では使わない（4 章） |
@@ -244,11 +245,13 @@ RETRYABLE: frozenset[str]; FATAL: frozenset[str]                         # 下�
 **引数の決まり方は 2 通り。**
 
 - **自動（既定）**: 設定ファイルに `complete_args` / `agent_args` を書いていないとき。`agent_cli.base_args` が版に合わせて決める。
-- **固定**: 設定ファイルに書いたとき。0.11.0 と同じく**書いたとおりに丸ごと使い**、版に合わせた調整（道具の禁止の追加・`--max-budget-usd`）は行わない。
-  古い設定ファイルはそのまま動く。
+- **固定**: 設定ファイルに書いたとき、または Python から `BackendConfig` に `complete_args` / `agent_args` を渡したとき（省略は `None`）。
+  0.11.0 と同じく**書いたとおりに丸ごと使い**、版に合わせた調整（道具の禁止の追加・`--max-budget-usd`）は行わない。
+  古い設定ファイルはそのまま動く。固定した引数は `check` に表示しない（claude の `--settings` の JSON に秘密を書けるため）。
 
-**版の判定。** `CLIBackend.detect()` が `<command> --version` を 1 回実行して `CliInfo` を得る（15 秒で打ち切り、失敗したら「不明」）。
-`cli.py` の各コマンドがモデルを呼ぶ前に呼ぶ。`check` は版・自動か固定か・使う引数を表示する。
+**版の判定。** `CLIBackend.detect()` が `<command> --version` をバックエンドのインスタンスごとに 1 回実行して `CliInfo` を得る
+（15 秒で打ち切り。終了コードが 0 のときだけ、標準出力と標準エラーの両方から版を読む。それ以外は「不明」）。
+`cli.py` の各コマンドがモデルを呼ぶ前に呼ぶ。`check` は版・自動か固定か・自動の引数を表示する（固定の引数とラッパーの出力は表示しない）。
 `detect()` を呼ばずに使った場合（ライブラリとして使う・テスト）は 0.11.0 と同じ引数で動き、CLI が引数を拒んだとき（`bad_option`）にだけ版を調べ直して 1 回やり直す。
 
 **失敗の扱い。**
@@ -267,13 +270,16 @@ BudgetExceeded(RuntimeError)              # 今までどおり。cost_cap（1 �
 `describe()`（`check` の表示）、`Budget.remaining()`（今日の残り。共有の上限があれば近いほう）、`UsageLimitReached`、`VERSION_TIMEOUT`。
 `DEFAULTS` は `agent_cli.base_args`（版が不明なとき）から作るので、0.11.0 と同じ値のまま 1 か所で決まる。
 
-- `retryable` な失敗だけを `retries` 回やり直す。待ち方は今までと同じ（`retry_wait × 回数`）。
-- `fatal` な失敗は `run_agent` が `infra_error` に包まずに送出する。並列のロールアウトは最初の例外で残りを止める仕組み
-  （`rollout.py:119-126`）をすでに持っているので、未ログインのまま全タスクを 3 回ずつ試すことがなくなる。
+- `retryable` な失敗だけを `retries` 回やり直す。待ち方は今までと同じ（`retry_wait × 回数`）。`retries` は 0 以上の整数でなければ
+  設定エラーにし、やり直しは `range` の回数で区切る（引数を拒まれて版を調べ直したときだけ、もう 1 巡する）。
+- `fatal` な失敗は `run_agent` が `infra_error` に包まずに送出する。並列のロールアウトでは、例外を出したワーカーがその場で
+  新しい CLI の開始を止め（`refuse_new_runs`）、まだ始まっていないタスクは始めない。親は最初の例外を送出し、実行中の CLI を止める。
 - 利用上限（`UsageLimitReached`）は `BudgetExceeded` の一種にする。`improve` はすでに `BudgetExceeded` を「今日は止めて、続きは次回」と扱っている
   （`cli.py:357-359`）ので、同じ経路で止まり、完了した段階は残る。
 - CLI がモデルを動かす前に拒んだ呼び出し（`fatal` な失敗）は `unpriced_calls` に数えない（codex が上限で失敗しただけで「費用を報告しない CLI は 1 日 1 回」に当たるのを防ぐ）。
   費用が報告された呼び出しは、失敗でもその費用を数える（今までどおり）。
+- 上限つきの実行が利用上限で止まると、`improve` は `Budget.pause()` で台帳に止まった実行を記録する。同じ日でも、その実行の続きは 1 回だけ
+  「1 日 1 回」に数えずに始められる（新しい実行は翌日から）。
 
 ### 6.4 `budget.py`（第 1 段階）
 
@@ -401,7 +407,7 @@ v1 のまま。足すのは `wiki/archive/`・`wiki/lint.json` と `spend.json` 
 
 | 対象 | この PR での扱い |
 |---|---|
-| CLI のコマンドとオプション | 変更なし。追加もなし（`check` の表示が 2 行増える） |
+| CLI のコマンドとオプション | 変更なし。追加もなし（`check` に版と各モードの引数の行が増える。固定の引数は表示しない） |
 | バックエンド設定ファイル（`--backend-config`） | キーは同じ。`complete_args` / `agent_args` を書いた設定は 0.11.0 と同じ引数になる（テストで固定） |
 | `~/wikiskill-work` のスイートとワークスペース | 形式の変更なし。移行の作業は不要。0.11.0 に戻しても動く |
 | `improve.json`・`settings.json`・`spend.json`・`spend-total.json` | 変更なし |
@@ -409,11 +415,12 @@ v1 のまま。足すのは `wiki/archive/`・`wiki/lint.json` と `spend.json` 
 | `tools/integrate.py` で入れた環境 | 同じコマンドを `--force` 付きで実行し直す（`CLAUDE.md` の手順どおり） |
 | Python から `wikiskill.backends` を使うコード | 名前はすべて残る。`BackendError` に `kind` などの属性が増える。未ログインと利用上限は `run_agent` が `infra_error` で返さず例外を送出する（下の「動きが変わる点」） |
 
-**動きが変わる点（どれも失敗時だけ）**
+**動きが変わる点**（3 は成功する呼び出しにも効く）
 
 1. 未ログイン・請求の問題・使えないモデル・受け付けられない引数は、やり直さずにすぐ止まり、原因と対処を表示する（今までは 3 回試してから「CLI の障害」）。
 2. CLI の利用上限は「paused」として止まる（`improve` は終了コード 0 で、次の feedback で続きから。`evolve` / `evaluate` は終了コード 1 で、同じコマンドの再実行で続きから）。
-3. 版を確認できた claude では、エージェント実行で予約・通知・ほかのセッションへの送信の道具を禁止する。上限つきの実行では 1 回の費用にも上限を付ける。
+3. 版を確認できた claude の自動の引数では、エージェント実行で予約・通知・ほかのセッションへの送信の道具を禁止する。上限つきの実行では 1 回の費用にも上限を付ける。
+   2.1.169 より前と確認できた claude は、自動の引数では呼び出さずに止まる（0.11.0 も引数エラーで止まっていた）。
 4. 失敗した呼び出しを「費用を報告しない呼び出し」として数えない。
 
 利用者から見て壊れるもの（オプション・設定キー・ファイル形式・フォルダ構成）は無いので、**0.12.0** とする。
@@ -427,7 +434,8 @@ v1 のまま。足すのは `wiki/archive/`・`wiki/lint.json` と `spend.json` 
 - [x] `backends.py` をその上に載せ替え（6.3 節）。古い設定ファイルの互換をテストで固定
 - [x] `check` に版・引数の決まり方の表示を追加
 - [x] `CHANGELOG.md`、0.12.0、ドキュメントの該当箇所（`docs/CONFIGURATION.md`・`docs/ARCHITECTURE.md`）
-- [x] テスト: `tests/test_agent_cli.py`（実測した出力で解析と分類を固定）、`tests/test_adapter.py`（版の判定・固定した引数・止まる失敗をプロセス越しに確認）。既存のテストは変更なし
+- [x] テスト: `tests/test_agent_cli.py`（実測した出力で解析と分類を固定）、`tests/test_adapter.py`（版の判定・固定した引数・止まる失敗をプロセス越しに確認）。
+  既存のテストは、`_run` が（終了コード, 標準出力, 標準エラー）を返す形になったのに合わせて模擬の値を 1 か所変えただけ
 
 ### 第 1 段階: 上限の集約と、導入先での確認が要る修正（小さい PR を 3 つ）
 

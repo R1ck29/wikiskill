@@ -158,7 +158,7 @@ CLAUDE.md, INSTALL_PROMPT.md                   Claude に組み込みを頼む�
 - **採点方法を追加**: `config.py` の `SCORER_TYPES`（正解必須なら `ANSWER_REQUIRED` も）と、`scoring.py` の `Scorer.auto`
 - **新しい版の CLI に合わせる**: `agent_cli/capabilities.py` の `CAPABILITIES` に「機能名 → 最初の版」を 1 行足し、`base_args` / `call_args` でその機能を使う。
   失敗の新しい文面は `agent_cli/errors.py` の表に足し、実際の出力を `tests/test_agent_cli.py` に固定する
-- **CLI を追加**: `agent_cli` の `KINDS`・`base_args`・`parse_output` に追加し、`backends.py` で `CLIBackend` を継承したクラスを作って `BACKENDS` に登録し、`cli.py` の `--backend` の選択肢に加える
+- **CLI を追加**: `agent_cli` の `KINDS`・版の読み方（`_VERSION_RE`）・`CAPABILITIES`・`REQUIRED`・`VERIFIED`・`base_args`・`parse_output` に追加し、`backends.py` で `CLIBackend` を継承したクラスを作って `DEFAULTS` と `BACKENDS` に登録し、`cli.py` の `--backend` の選択肢に加える
 
 ## 4. 論文との対応と差分
 
