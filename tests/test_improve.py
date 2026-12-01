@@ -13,7 +13,7 @@ from tests.fakes import FakeBackend, TempDirTest
 from tests.test_cli import run_cli
 from tests.test_evolve import write_suite
 from wikiskill import cli
-from wikiskill.backends import Budget, BudgetExceeded
+from wikiskill.backends import Budget, BudgetExceeded, UsageLimitReached
 from wikiskill.config import ConfigError, load_suite
 from wikiskill.evolve import has_work, is_done
 from wikiskill.improve import (
@@ -282,6 +282,37 @@ class ImproveTest(TempDirTest):
         self.started.assert_not_called()  # a finished round waits for --min-new rows again
         Workspace(self.ws).state_path.write_text("{broken", encoding="utf-8")
         self.assertIn("recorded", self.add_feedback(1)[-1])  # a damaged state never blocks recording
+
+    def test_a_usage_limit_after_an_unpriced_success_resumes_the_same_day(self):
+        """codex reports no cost: one finished call uses the day's one budgeted run. A run its usage limit
+        stopped may still go on the same day once the limit resets; a new run waits for a new day."""
+        self.assertEqual(self.improve()[0], 0)
+        self.add_feedback(3)
+        real_round, budgets = cli._evolve_round, []
+
+        def codex_round(args, ws, merged, budget):
+            budgets.append(budget)
+            budget.add(None)  # a codex call that finished
+            if len(budgets) == 1:
+                raise UsageLimitReached("the usage limit of `codex` is reached (try again at 4:26 AM)")
+            real_round(args, ws, merged, budget)
+
+        with mock.patch("wikiskill.cli._evolve_round", codex_round):
+            code, out = self.improve("--daily-budget", 10)
+            self.assertEqual(code, 0, out)
+            self.assertIn("paused: the usage limit of `codex` is reached", out)
+            self.assertIn("after the limit resets", out)
+            self.started.reset_mock()
+            self.assertIn("started", self.add_feedback(1)[-1])  # feedback starts the unfinished run again
+            self.started.assert_called_once()
+            code, out = self.improve("--daily-budget", 10)  # the same day, the CLI's limit has reset
+            self.assertEqual(code, 0, out)
+            self.assertEqual(len(budgets), 2)
+            self.assertNotIn("paused", out)
+            self.add_feedback(3)
+            code, out = self.improve("--daily-budget", 10)  # a new run: the day's one is used
+            self.assertIn("paused: the CLI reports no cost, so budgeted runs are limited to one a day", out)
+            self.assertEqual(len(budgets), 2)
 
     def test_a_budget_spent_mid_round_keeps_the_progress_and_exports(self):
         real_round = cli._evolve_round

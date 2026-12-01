@@ -17,6 +17,9 @@ flags appear on the command line (Windows limits command lines to 32k chars and
 
 A `Budget` caps what one day of budgeted (automatic) runs may spend, measured from the
 cost each CLI call reports.
+
+What the command lines look like and what their output means lives in `agent_cli`; this module
+runs the processes and owns the policy: config files, retries, budgets, which failures stop a run.
 """
 from __future__ import annotations
 
@@ -36,57 +39,215 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import agent_cli
+from .agent_cli import CallSpec, CliInfo
 from .config import ConfigError
 from .util import locked, read_json, write_json
 
 log = logging.getLogger(__name__)
 
-# Defaults verified with claude 2.1.295 and codex-cli 0.146.1. Override them with
-# a backend config file (see docs/CONFIGURATION.md) if your CLI version differs.
+# The arguments of a CLI whose version is not known: the ones verified with claude 2.1.295 and
+# codex-cli 0.146.1. Once the version is known (CLIBackend.detect) agent_cli adapts them to it.
+# A backend config file replaces them and switches the adapting off (see docs/CONFIGURATION.md).
 DEFAULTS: dict[str, dict[str, object]] = {
-    "claude": {
-        "command": "claude",
-        "model_flag": "--model",
-        "complete_args": ["-p", "--safe-mode", "--output-format", "json", "--tools", "",
-                          "--no-session-persistence"],
-        "agent_args": ["-p", "--safe-mode", "--output-format", "stream-json", "--verbose",
-                       "--permission-mode", "bypassPermissions",
-                       "--disallowedTools", "WebFetch,WebSearch", "--no-session-persistence"],
-    },
-    "codex": {
-        "command": "codex",
-        "model_flag": "-m",
-        "complete_args": ["exec", "--json", "--skip-git-repo-check", "--ephemeral",
-                          "--sandbox", "read-only", "-c", "web_search=disabled"],
-        "agent_args": ["exec", "--json", "--skip-git-repo-check", "--ephemeral",
-                       "--sandbox", "workspace-write", "-c", "web_search=disabled"],
-    },
+    kind: {"command": kind, "model_flag": model_flag,
+           **{f"{mode}_args": list(agent_cli.base_args(kind, mode)) for mode in agent_cli.MODES}}
+    for kind, model_flag in (("claude", "--model"), ("codex", "-m"))
 }
+VERSION_TIMEOUT = 15  # seconds `<command> --version` may take
 
 
 _MODEL_RE = re.compile(r"\w[\w.:/@+-]*")  # Anthropic, OpenAI and Bedrock ids / ARNs (never a flag)
 _LIVE: set = set()  # running CLI processes, so Ctrl+C in the main thread can stop worker-thread runs
 _LIVE_LOCK = threading.Lock()
 _STOP = threading.Event()  # set on Ctrl+C: no new CLI starts and no retries until reset_stop()
+# what to do about a failure that stops the run ({cli} is the command)
+_ADVICE = {
+    "auth": "make `{cli}` work on its own (log in or set the API key), then run the same command again",
+    "billing": "the account behind `{cli}` cannot be charged; fix that, then run the same command again",
+    "bad_option": "this `{cli}` version does not take these arguments; set the ones it takes in a backend "
+                  "config (docs/CONFIGURATION.md, section 3)",
+    "old_version": "update `{cli}`, or write the arguments it takes in a backend config (docs/CONFIGURATION.md, "
+                   "section 3)",
+    "bad_model": "choose a model this `{cli}` can use with --model",
+}
+
+
+HIDDEN = "[hidden]"  # what error messages show instead of a value that may be a secret
+_SECRET_MIN = 8  # shorter pinned values are words like "acceptEdits" (or too short to be a key)
+# secrets any CLI or wrapper may echo, also ones that never were arguments (an env var, a header)
+_SECRET_FIELD = re.compile(r"((?:token|secret|password|passwd|api[_-]?key|authorization|credentials?)"
+                           r"[\\\"']*\s*[:=]\s*[\\\"']*)((?:bearer|basic|token|digest)\s+)?([^\s\\\"',}]+)",
+                           re.IGNORECASE)
+_SECRET_SHAPE = re.compile(r"\b(?:sk|pk|rk)-[\w-]{8,}|\b(?:bearer|basic)\s+[\w.~+/-]{8,}=*", re.IGNORECASE)
+# what a CLI says after `token:` about the value instead of the value itself (kept, it is the diagnosis)
+_REASONS = frozenset({"expired", "invalid", "missing", "required", "revoked", "malformed", "rejected", "denied",
+                      "unauthorized", "incorrect", "unknown", "empty", "none", "null", "undefined", "unset",
+                      "absent", "not", "failed", "refused", "wrong", "bad", "disabled", "unsupported",
+                      "bearer", "basic", "digest"})  # a scheme with nothing after it
+# a pinned TOML override (codex -c key="value"): a dotted key of bare, "basic" and 'literal' parts, then =
+_TOML_PART = r"(?:[\w-]+|\"(?:[^\"\\\n]|\\.)*\"|'[^'\n]*')"
+_TOML_KEY = re.compile(rf"\s*{_TOML_PART}(?:\s*\.\s*{_TOML_PART})*\s*=")
+# the four TOML strings (multi-line basic, multi-line literal, basic, literal) as TOML 1.0 reads them:
+# a multi-line string may end in one or two of its own quotes; a comment outside a string is skipped
+# whole, so its quotes delimit nothing
+_TOML_STRING = re.compile(r'"""((?:[^"\\]|\\.|"(?!""))*)("{3,5})'
+                          r"|'''((?:[^']|'(?!''))*)('{3,5})"
+                          r'|"((?:[^"\\\n]|\\.)*)"'
+                          r"|'([^'\n]*)'"
+                          r"|#[^\n]*", re.DOTALL)
+_TOML_ESCAPE = re.compile(r'\\(?:([btnfre"\\])|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|x([0-9A-Fa-f]{2})'
+                          r'|[ \t]*\r?\n\s*)')  # the last: a line-ending backslash (multi-line only)
+_TOML_ESCAPED = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", "e": "\x1b", '"': '"', "\\": "\\"}
+_SCHEME = re.compile(r"(?:bearer|basic|token|digest)\s+(\S+)", re.IGNORECASE)  # "Bearer <credential>"
+_ENDPOINT = re.compile(r"https?://[\w.\-]+(?::\d+)?/?")  # a bare host (and port): where, not who
+
+
+def secret_values(args: list[str]) -> tuple[str, ...]:
+    """What of `args` (arguments a config pins) an error message may not show, longest first.
+
+    Every value of 8 characters or more (not the option names, not the words of the automatic arguments,
+    not a bare endpoint), the strings inside a JSON value (claude's --settings holds env vars), the value of
+    a TOML override (codex -c key="value") and the strings quoted in it, and their escaped forms."""
+    safe = {arg for kind in agent_cli.KINDS for mode in agent_cli.MODES
+            for info in (agent_cli.unknown(kind), agent_cli.CliInfo(kind, (999,)))
+            for arg in agent_cli.base_args(kind, mode, info)}
+    values: set[str] = set()
+    for arg in args:
+        value = arg.split("=", 1)[1] if arg.startswith("-") and "=" in arg else "" if arg.startswith("-") else arg
+        if len(value) < _SECRET_MIN or value in safe:
+            continue
+        values.update(v for text in _parts(value) if len(text) >= _SECRET_MIN and not _ENDPOINT.fullmatch(text)
+                      for v in (text, json.dumps(text)[1:-1], repr(text)[1:-1]))
+    return tuple(sorted(values, key=len, reverse=True))
+
+
+def _parts(value: str) -> list[str]:
+    """`value` and what a CLI may echo of it once parsed: JSON string leaves, a TOML value and its strings,
+    and the credential after an authorization scheme ("Bearer <credential>")."""
+    found = [value]
+    with contextlib.suppress(ValueError):
+        found += _json_strings(json.loads(value))
+    key = _TOML_KEY.match(value)
+    if key:
+        said = value[key.end():].strip()
+        found += [said, said.strip("\"'"), *_toml_strings(said)]  # codex keeps an unparsable value unquoted
+    return found + [m.group(1) for text in found for m in [_SCHEME.match(text)] if m]
+
+
+def _toml_strings(text: str) -> list[str]:
+    """The strings in the TOML value `text` as a TOML parser reads them, and as they were written."""
+    found = []
+    for match in _TOML_STRING.finditer(text):
+        multi_basic, basic_end, multi_literal, literal_end, basic, literal = match.groups()
+        if multi_basic is not None:
+            written = multi_basic + basic_end[3:]
+            found += [written, _toml_unescape(_multi_line(written))]
+        elif multi_literal is not None:
+            written = multi_literal + literal_end[3:]
+            found += [written, _multi_line(written)]
+        elif basic is not None:
+            found += [basic, _toml_unescape(basic)]
+        elif literal is not None:
+            found.append(literal)
+    return found
+
+
+def _multi_line(text: str) -> str:
+    """A multi-line TOML string as read: CRLF is a newline, and a newline right after the quotes goes."""
+    return text.replace("\r\n", "\n").removeprefix("\n")
+
+
+def _toml_unescape(text: str) -> str:
+    def one(match: re.Match) -> str:
+        name, *codes = match.groups()
+        if name:
+            return _TOML_ESCAPED[name]
+        code = next((c for c in codes if c), None)
+        if code is None:
+            return ""  # a line-ending backslash joins the lines
+        try:
+            return chr(int(code, 16))
+        except ValueError:  # beyond U+10FFFF: not TOML, so keep it as written
+            return match.group(0)
+    return _TOML_ESCAPE.sub(one, text)
+
+
+def _json_strings(data: Any) -> list[str]:
+    if isinstance(data, str):
+        return [data]
+    items = data.values() if isinstance(data, dict) else data if isinstance(data, list) else ()
+    return [text for item in items for text in _json_strings(item)]
+
+
+def redact(text: str, values: tuple[str, ...] = ()) -> str:
+    """`text` (what a CLI said) with `values` and anything shaped like a secret replaced by HIDDEN.
+
+    agent_cli cuts long messages, so a value may also be cut at either end of `text`, or `text` may be
+    nothing but a cut piece of it: that part goes too. A reason word after a label such as `token:`
+    ("expired", "invalid") stays; any other value after it goes."""
+    for value in values:
+        text = text.replace(value, HIDDEN)
+        for size in range(min(len(value) - 1, len(text)), 3, -1):
+            if text.endswith(value[:size]):
+                text = text[:-size] + HIDDEN
+                break
+        for size in range(min(len(value) - 1, len(text)), 3, -1):
+            if text.startswith(value[-size:]):
+                text = HIDDEN + text[size:]
+                break
+    text = _SECRET_FIELD.sub(_hide_field, text)
+    return _SECRET_SHAPE.sub(HIDDEN, text)
+
+
+def _hide_field(match: re.Match) -> str:
+    label, scheme, said = match.groups()
+    if said == HIDDEN or (not scheme and said.lower().rstrip(".;:!") in _REASONS):
+        return match.group(0)  # already hidden, or a reason such as "token: expired"
+    return label + HIDDEN  # the scheme goes too: "Basic" says how to read what follows
 
 
 class BackendError(RuntimeError):
-    """The CLI could not be run or returned no usable answer."""
+    """The CLI could not be run or returned no usable answer.
+
+    `kind` is one of agent_cli.errors: it says whether trying again can help (`retryable`) and whether
+    the whole run must stop because every further call would fail the same way (`fatal`).
+    """
+
+    def __init__(self, message: str, kind: str = "unknown") -> None:
+        super().__init__(message)
+        self.kind = kind
+
+    @property
+    def retryable(self) -> bool:
+        return self.kind in agent_cli.RETRYABLE
+
+    @property
+    def fatal(self) -> bool:
+        return self.kind in agent_cli.FATAL
 
 
 class StoppedError(BackendError):
     """The run was stopped by the user (Ctrl+C); never retried."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, kind="stopped")
 
 
 class BudgetExceeded(RuntimeError):
     """Today's budget is spent: the run stops (not retried, nothing scored) and resumes from its saved stage."""
 
 
+class UsageLimitReached(BudgetExceeded):
+    """The CLI's own usage limit is reached: the run stops like a spent budget and resumes after the reset."""
+
+
 class Budget:
     """A daily limit in USD for budgeted runs, kept in a ledger file (<workspace>/spend.json).
 
     Spend is the cost each CLI call reports. A CLI that reports none (codex) cannot be
-    measured, so it gets one budgeted run a day instead. A `shared` budget (the total of all
+    measured, so it gets one budgeted run a day instead; a run the CLI's usage limit stopped
+    (`pause`) may still be resumed the same day, once. A `shared` budget (the total of all
     automatic runs) is charged and checked together with this one. Ledger updates hold an OS
     lock, so runs of other workspaces that share a ledger never overwrite each other's spend.
     """
@@ -96,26 +257,28 @@ class Budget:
         self._lock = threading.Lock()  # rollout workers share one budget
 
     def today(self) -> dict[str, Any]:
-        """Today's ledger: spend in USD, calls that reported no cost, and runs started."""
+        """Today's ledger: spend in USD, calls that reported no cost, runs started, and the ledger of the
+        run a usage limit stopped ("paused": that run may resume although its day's one run is used)."""
         try:
             data = read_json(self.path)
         except (OSError, ValueError):
             data = None
-        day = {"date": time.strftime("%Y-%m-%d"), "usd": 0.0, "unpriced_calls": 0, "runs": 0}
+        day = {"date": time.strftime("%Y-%m-%d"), "usd": 0.0, "unpriced_calls": 0, "runs": 0, "paused": ""}
         if isinstance(data, dict) and data.get("date") == day["date"]:
             for key, default in day.items():
                 if isinstance(data.get(key), type(default)):
                     day[key] = data[key]
         return day
 
-    def blocked(self) -> str | None:
+    def blocked(self, owner: str | None = None) -> str | None:
         """Why no new budgeted run may start today, or None."""
+        owner = owner or str(self.path.resolve())
         day = self.today()
         if day["usd"] >= self.limit:
             return self._spent(day)
-        if day["unpriced_calls"] and day["runs"]:
+        if day["unpriced_calls"] and day["runs"] and day["paused"] != owner:
             return "the CLI reports no cost, so budgeted runs are limited to one a day"
-        return self.shared.blocked() if self.shared else None
+        return self.shared.blocked(owner) if self.shared else None
 
     def start_run(self) -> None:
         reason = self.blocked()
@@ -124,6 +287,15 @@ class Budget:
         for budget in self._chain():
             with budget._update() as day:
                 day["runs"] += 1
+                day["paused"] = ""  # a resumed run uses its pause up
+
+    def pause(self) -> None:
+        """The run stopped at the CLI's usage limit before it finished: let it resume today (once per pause).
+
+        The shared ledger keeps only the last paused workspace: another one waits for a new day (never overspends)."""
+        for budget in self._chain():
+            with budget._update() as day:
+                day["paused"] = str(self.path.resolve())
 
     def check(self) -> None:
         """Raise BudgetExceeded before a call once today's spend reached a limit."""
@@ -131,6 +303,10 @@ class Budget:
             day = budget.today()
             if day["usd"] >= budget.limit:
                 raise BudgetExceeded(budget._spent(day))
+
+    def remaining(self) -> float:
+        """USD left today before the nearest limit (this budget's or the shared one's); never below 0."""
+        return max(0.0, min(budget.limit - budget.today()["usd"] for budget in self._chain()))
 
     def _spent(self, day: dict[str, Any]) -> str:
         return f"{self.label} of ${self.limit:.2f} is spent (${day['usd']:.2f})"
@@ -169,15 +345,36 @@ class AgentResult:
 
 @dataclass(frozen=True)
 class BackendConfig:
+    """How to run one CLI. `complete_args` / `agent_args` left out (None) are chosen for the CLI version;
+    given ones (a config file's, or a Python caller's as in 0.11.0) are `pinned`: used as written, never
+    adapted, never shown by `check` (they may hold secrets, e.g. an API key in claude's --settings)."""
+
     kind: str
     command: str
     model: str | None = None
     model_flag: str = "--model"
-    complete_args: tuple[str, ...] = ()
-    agent_args: tuple[str, ...] = ()
+    complete_args: tuple[str, ...] | None = None
+    agent_args: tuple[str, ...] | None = None
     timeout: int = 1800
     retries: int = 2
     retry_wait: float = 10.0
+    # the modes ("complete", "agent") whose arguments were given; None: worked out from the arguments
+    pinned: frozenset[str] | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.retries, int) or isinstance(self.retries, bool) or self.retries < 0:
+            raise ConfigError(f"retries must be a whole number of 0 or more, not {self.retries!r}")
+        pinned = set(self.pinned or ())
+        for mode in agent_cli.MODES:
+            args = getattr(self, f"{mode}_args")
+            # left out: the arguments of an unknown version until the backend reads the real one
+            default = tuple(agent_cli.base_args(self.kind, mode)) if self.kind in agent_cli.KINDS else ()
+            chosen = default if args is None else tuple(str(a) for a in args)
+            # given (pinned=None), or other than the defaults (also through dataclasses.replace): used as written
+            if (self.pinned is None and args is not None) or chosen != default:
+                pinned.add(mode)
+            object.__setattr__(self, f"{mode}_args", chosen)
+        object.__setattr__(self, "pinned", frozenset(pinned))
 
 
 def load_backend_config(kind: str, model: str | None = None,
@@ -185,15 +382,20 @@ def load_backend_config(kind: str, model: str | None = None,
     """Built-in defaults for `kind`, overridden by the `kind` section of a JSON config file."""
     if kind not in DEFAULTS:
         raise ConfigError(f"unknown backend {kind!r}; choose from {sorted(DEFAULTS)}")
-    values = dict(DEFAULTS[kind])
+    # the arguments are left out unless the file writes them: then they are chosen for the CLI version
+    values = {key: value for key, value in DEFAULTS[kind].items() if not key.endswith("_args")}
     if config_path:
         overrides = read_json(Path(config_path)).get(kind, {})
-        unknown = set(overrides) - set(BackendConfig.__dataclass_fields__)
+        unknown = set(overrides) - (set(BackendConfig.__dataclass_fields__) - {"pinned"})
         if unknown:
             raise ConfigError(f"unknown keys in backend config: {sorted(unknown)}")
+        for key in (f"{mode}_args" for mode in agent_cli.MODES):
+            # written means pinned: null would silently pick the automatic arguments (bypassPermissions)
+            if key in overrides and not isinstance(overrides[key], list):  # the value is not shown: a secret?
+                found = "null" if overrides[key] is None else f"a {type(overrides[key]).__name__}"
+                raise ConfigError(f"{key} in a backend config must be a list of arguments, not {found}; "
+                                  "leave the key out for the arguments chosen for the CLI version")
         values.update(overrides)
-    for key in ("complete_args", "agent_args"):
-        values[key] = tuple(str(a) for a in values[key])
     values["kind"] = kind
     if model:
         values["model"] = model
@@ -210,6 +412,10 @@ class CLIBackend:
     def __init__(self, config: BackendConfig, budget: Budget | None = None) -> None:
         self.config = config
         self.budget = budget
+        self.cli: CliInfo = agent_cli.unknown(config.kind)  # the version, once detect() has looked
+        self._detected = False
+        # a wrapper may echo its arguments when it fails: no pinned value goes on into an error or a log
+        self._secrets = secret_values([arg for mode in sorted(config.pinned) for arg in getattr(config, f"{mode}_args")])
 
     @property
     def name(self) -> str:
@@ -217,70 +423,211 @@ class CLIBackend:
 
     def complete(self, prompt: str, system: str | None = None) -> str:
         with tempfile.TemporaryDirectory(prefix="wikiskill-") as tmp:
-            args, stdin = self._complete_args(prompt, system, Path(tmp))
-            return self._retry(lambda: self._call(args, stdin, Path(tmp), self._parse_complete))
+            return self._retry(lambda: self._call("complete", prompt, system, Path(tmp), Path(tmp)), "complete").text
 
     def run_agent(self, prompt: str, system: str | None, cwd: Path) -> AgentResult:
         with tempfile.TemporaryDirectory(prefix="wikiskill-") as tmp:
-            args, stdin = self._agent_args(prompt, system, Path(cwd), Path(tmp))
             try:
-                return self._retry(lambda: self._call(args, stdin, Path(cwd), self._parse_agent))
+                outcome = self._retry(lambda: self._call("agent", prompt, system, Path(cwd), Path(tmp)), "agent")
             except BackendError as e:
+                if e.fatal:  # every other task would fail the same way: stop the run, do not score an outage
+                    raise
                 return AgentResult("", f"(agent run failed: {e})", ok=False, error=str(e), infra_error=True)
+            return AgentResult(outcome.text, outcome.trace, ok=True)
 
-    def _call(self, args: list[str], stdin: str, cwd: Path, parse: Callable):
+    # ----- version and arguments ---------------------------------------------------
+    def detect(self) -> CliInfo:
+        """Ask the CLI for its version (`--version`, once) so the arguments fit it; unknown when that fails."""
+        exe = shutil.which(self.config.command)
+        if self._detected or not exe:
+            return self.cli
+        try:
+            returncode, stdout, stderr = run_process([exe, *agent_cli.VERSION_ARGS], "",
+                                                     Path(tempfile.gettempdir()), VERSION_TIMEOUT)
+        except StoppedError:
+            raise
+        except (BackendError, OSError):
+            returncode, stdout, stderr = None, "", ""
+        # only a command that succeeded tells the version; a warning may be on one stream, the version on the other
+        self.cli = agent_cli.parse_version(self.config.kind, f"{stdout}\n{stderr}" if returncode == 0 else "")
+        self._detected = True
+        log.debug("%s is %s", self.config.command, self.cli.label())
+        return self.cli
+
+    def base_args(self, mode: str) -> tuple[str, ...]:
+        """The fixed arguments of a call: the config's as written, else the ones for this CLI version.
+
+        Raises BackendError (`old_version`) when the version is known to lack what an unattended run needs."""
+        if mode in self.config.pinned:
+            return getattr(self.config, f"{mode}_args")
+        problem = self.unsupported()
+        if problem:
+            raise BackendError(problem, "old_version")
+        return agent_cli.base_args(self.config.kind, mode, self.cli)
+
+    def unsupported(self) -> str | None:
+        """Why a call whose arguments are chosen automatically cannot run with this CLI version, or None."""
+        reason = agent_cli.unsupported(self.cli)
+        if not reason or set(agent_cli.MODES) <= self.config.pinned:
+            return None
+        return _with_advice(reason, "old_version", self.config.command)
+
+    def describe(self) -> list[str]:
+        """Lines for `check`: the version found and how the arguments of each call are chosen.
+
+        Arguments the config gives are not shown: they may hold secrets (claude's --settings takes JSON
+        with environment variables), and `check` output is often pasted into issues and agent logs."""
+        lines = [f"version: {self.cli.label()}"]
+        if self.cli.version is None and self.config.pinned != set(agent_cli.MODES):
+            lines.append(f"  the version could not be read: using the arguments verified with "
+                         f"{self.config.kind} {agent_cli.VERIFIED[self.config.kind]}")
+        problem = self.unsupported()
+        for mode in agent_cli.MODES:
+            if mode in self.config.pinned:
+                lines.append(f"{mode} arguments: set by the backend config, used as written (not shown)")
+            elif problem:
+                lines.append(f"{mode} arguments: none for this version: {problem}")
+            else:
+                source = "chosen for this version" if self.cli.version else "defaults"
+                shown = " ".join(arg or '""' for arg in self.base_args(mode))
+                lines.append(f"{mode} arguments ({source}): {shown}")
+        return lines
+
+    def _args(self, mode: str, prompt: str, system: str | None, cwd: Path, tmp: Path) -> tuple[list[str], str]:
+        """The command line and the stdin text of one call."""
+        kind = self.config.kind
+        base = self.base_args(mode)
+        # one call may not spend more than what is left of today's budget (given arguments stay as written).
+        # The CLI caps at its own estimate, so a call may still overshoot a little; parallel calls each get
+        # the whole remainder (docs/design/REDESIGN.md, section 9).
+        cap = self.budget.remaining() if self.budget and mode not in self.config.pinned else None
+        if cap is not None and self.cli.has("max_budget_usd") and agent_cli.cost_cap(cap) is None:
+            raise BudgetExceeded(f"less than ${agent_cli.MIN_COST_CAP_USD:.2f} is left of {self.budget.label}")
+        system_file = _write_prompt_file(tmp, "system.md", system) if system and kind == "claude" else None
+        spec = CallSpec(mode, self.config.model, system_file, str(cwd), cap)
+        args = agent_cli.call_args(kind, base, spec, self.cli, self.config.model_flag)
+        return args, agent_cli.join_prompt(kind, system, prompt)
+
+    def _call(self, mode: str, prompt: str, system: str | None, cwd: Path, tmp: Path) -> agent_cli.Outcome:
         if self.budget:
             self.budget.check()
-        stdout = self._run(args, stdin, cwd)
-        cost = self._cost(stdout)
-        # calls that fail with output cost too; a cut-off call of a CLI that reports costs adds nothing
-        if self.budget and (cost is not None or not self.reports_cost):
+        args, stdin = self._args(mode, prompt, system, cwd, tmp)
+        returncode, stdout, stderr = self._run(args, stdin, cwd)
+        outcome = agent_cli.parse_output(self.config.kind, mode, stdout)
+        error = self._exit_error(returncode, stderr, outcome.error)
+        if stdout.strip():  # a CLI that printed nothing never got to the model (as before 0.12.0)
+            self._charge(outcome, error)
+        if error:
+            self._fail(error, None if error is outcome.error else returncode)
+        return outcome
+
+    @staticmethod
+    def _exit_error(returncode: int, stderr: str, parsed: agent_cli.CallError | None) -> agent_cli.CallError | None:
+        """The failure of a call: what the output says when it names one, else what stderr says.
+
+        A wrapper may print a banner on stdout and the real failure (an unknown option) on stderr, so a
+        non-zero exit never discards stderr just because stdout is not empty."""
+        if returncode == 0 or parsed is None or parsed.kind not in ("incomplete", "unknown"):
+            return parsed  # a finished answer, or a failure the output names
+        from_stderr = agent_cli.classify_exit(returncode, stderr) if stderr.strip() else None
+        if from_stderr and (from_stderr.kind != "unknown" or parsed.kind == "incomplete"):
+            return from_stderr
+        return parsed
+
+    def _charge(self, outcome: agent_cli.Outcome, error: agent_cli.CallError | None = None) -> None:
+        """Add the call to today's ledger. Calls that fail with output cost too; a cut-off call adds nothing,
+        and neither does a call the CLI refused before the model did any work (a usage limit, a bad login)."""
+        if not self.budget:
+            return
+        cost = outcome.usage.cost_usd if outcome.usage else None
+        if cost is not None:
             self.budget.add(cost)
-        return parse(stdout)
+        elif not self.reports_cost and not (error and error.fatal):
+            self.budget.add(None)
+
+    def _fail(self, error: agent_cli.CallError, returncode: int | None = None) -> None:
+        """Raise the exception for a failure the CLI reported (what it said, with echoed secrets hidden)."""
+        cli = self.config.command
+        said = redact(error.message, self._secrets)
+        message = (f"{cli} exited {returncode}: {said}" if returncode is not None
+                   else f"{self.config.kind} error: {said}")
+        if error.kind == "usage_limit":
+            raise UsageLimitReached(f"the usage limit of `{cli}` is reached ({said})")
+        if error.kind == "cost_cap":
+            raise BudgetExceeded(f"one call used up what was left of {self.budget.label if self.budget else 'the budget'}")
+        raise BackendError(_with_advice(message, error.kind, cli), error.kind)
 
     # ----- subprocess ----------------------------------------------------------
-    def _run(self, args: list[str], stdin: str, cwd: Path) -> str:
+    def _run(self, args: list[str], stdin: str, cwd: Path) -> tuple[int, str, str]:
+        """Run the CLI: (exit code, stdout, stderr). Raises only when it could not run or ran too long."""
         exe = shutil.which(self.config.command)
         if not exe:
-            raise BackendError(f"command {self.config.command!r} not found on PATH")
+            raise BackendError(f"command {self.config.command!r} not found on PATH", "not_found")
         returncode, stdout, stderr = run_process([exe, *args], stdin, cwd, self.config.timeout)
         if returncode is None:
-            raise BackendError(f"{self.config.command} timed out after {self.config.timeout}s")
-        if returncode != 0 and not stdout.strip():
-            raise BackendError(f"{self.config.command} exited {returncode}: {stderr.strip()[-2000:]}")
-        return stdout
+            raise BackendError(f"{self.config.command} timed out after {self.config.timeout}s", "timeout")
+        return returncode, stdout, stderr
 
-    def _retry(self, call: Callable):
+    def _retry(self, call: Callable, mode: str | None = None):
+        """`call` with up to `retries` retries; once more from the start if a rejected argument made the
+        backend read the CLI's version and that changed the arguments (at most 2 x (retries + 1) calls)."""
+        try:
+            return self._attempts(call)
+        except BackendError as e:
+            if e.kind != "bad_option" or not self._adapt(mode):
+                raise
+            log.warning("%s rejected an argument (%s); trying again with the arguments for %s",
+                        self.config.command, e, self.cli.label())
+            return self._attempts(call)
+
+    def _attempts(self, call: Callable):
         attempts = self.config.retries + 1
         for attempt in range(1, attempts + 1):
             try:
                 return call()
+            except StoppedError:
+                raise  # Ctrl+C or a failure elsewhere in the run: no new CLI starts
             except BackendError as e:
+                if not e.retryable:  # waiting does not help: a login, a model name, a missing command
+                    raise BackendError(_with_advice(str(e), e.kind, self.config.command), e.kind) from e
                 if attempt == attempts or _STOP.is_set():
                     raise
                 log.warning("%s call failed (attempt %d/%d): %s", self.name, attempt, attempts, e)
                 if _STOP.wait(self.config.retry_wait * attempt):  # wakes early on Ctrl+C
                     raise StoppedError("stopped by the user") from e
 
-    def _model_args(self) -> list[str]:
-        return [self.config.model_flag, self.config.model] if self.config.model else []
+    def _adapt(self, mode: str | None) -> bool:
+        """After the CLI rejected an argument: look up its version if nobody did; True when that changes
+        the arguments of this call (a library user who never called detect() gets the right ones this way)."""
+        if self._detected or mode is None:
+            return False
+        before = self.base_args(mode)
+        self.detect()
+        return before != self.base_args(mode)
 
-    # ----- implemented by subclasses ---------------------------------------------------
-    def _complete_args(self, prompt: str, system: str | None, tmp: Path) -> tuple[list[str], str]:
-        raise NotImplementedError
-
-    def _agent_args(self, prompt: str, system: str | None, cwd: Path, tmp: Path) -> tuple[list[str], str]:
-        raise NotImplementedError
-
+    # ----- kept for callers of 0.11.0 --------------------------------------------------
     def _parse_complete(self, stdout: str) -> str:
-        raise NotImplementedError
+        return self._parsed("complete", stdout).text
 
     def _parse_agent(self, stdout: str) -> AgentResult:
-        raise NotImplementedError
+        outcome = self._parsed("agent", stdout)
+        return AgentResult(outcome.text, outcome.trace, ok=True)
+
+    def _parsed(self, mode: str, stdout: str) -> agent_cli.Outcome:
+        outcome = agent_cli.parse_output(self.config.kind, mode, stdout)
+        if outcome.error:
+            self._fail(outcome.error)
+        return outcome
 
     def _cost(self, stdout: str) -> float | None:
         """USD the call reports, or None when the CLI reports no cost."""
-        return None
+        usage = agent_cli.parse_output(self.config.kind, "agent", stdout).usage
+        return usage.cost_usd if usage else None
+
+
+def _with_advice(message: str, kind: str, command: str) -> str:
+    advice = _ADVICE.get(kind, "").format(cli=command)
+    return f"{message}; {advice}" if advice and advice not in message else message
 
 
 def run_process(argv: list[str], stdin: str, cwd: Path, timeout: float) -> tuple[int | None, str, str]:
@@ -327,6 +674,12 @@ def kill_all_running() -> None:
         _kill_tree(proc)
 
 
+def refuse_new_runs() -> None:
+    """Let no new CLI start and no retry wait go on until reset_stop(); running ones are left alone."""
+    with _LIVE_LOCK:
+        _STOP.set()
+
+
 def reset_stop() -> None:
     """Allow CLI runs again (called at the start of each batch of rollouts)."""
     _STOP.clear()
@@ -349,139 +702,14 @@ def _write_prompt_file(tmp: Path, name: str, text: str) -> str:
     return str(path)
 
 
-def _json_lines(stdout: str) -> list[dict]:
-    events = []
-    for raw in stdout.splitlines():
-        line = raw.strip()
-        if line.startswith("{"):
-            try:
-                events.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-    return events
-
-
-def _block(text: str) -> str:
-    fence = "````" if "```" in text else "```"
-    return f"{fence}\n{text.rstrip()}\n{fence}"
-
-
 class ClaudeBackend(CLIBackend):
     """`claude -p`: system prompts via --system-prompt-file / --append-system-prompt-file."""
 
     reports_cost = True
 
-    def _complete_args(self, prompt, system, tmp):
-        args = [*self.config.complete_args, *self._model_args()]
-        if system:
-            args += ["--system-prompt-file", _write_prompt_file(tmp, "system.md", system)]
-        return args, prompt
-
-    def _agent_args(self, prompt, system, cwd, tmp):
-        args = [*self.config.agent_args, *self._model_args()]
-        if system:  # keep Claude Code's own agent prompt, append the task prompt + skills
-            args += ["--append-system-prompt-file", _write_prompt_file(tmp, "system.md", system)]
-        return args, prompt
-
-    def _cost(self, stdout):
-        try:  # `--output-format json` prints one object, stream-json one event per line
-            events = [json.loads(stdout)]
-        except json.JSONDecodeError:
-            events = _json_lines(stdout)
-        result = next((e for e in reversed(events) if isinstance(e, dict) and e.get("type") == "result"), None)
-        cost = (result or {}).get("total_cost_usd")
-        return float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None
-
-    def _parse_complete(self, stdout):
-        try:
-            data = json.loads(stdout)
-        except json.JSONDecodeError:
-            raise BackendError(f"claude returned non-JSON output: {stdout[:300]!r}") from None
-        if data.get("is_error") or not isinstance(data.get("result"), str):
-            raise BackendError(f"claude error: {str(data.get('result'))[:500]}")
-        return data["result"]
-
-    def _parse_agent(self, stdout):
-        events = _json_lines(stdout)
-        result = next((e for e in reversed(events) if e.get("type") == "result"), None)
-        if result is None:
-            raise BackendError("claude stream ended without a result event")
-        if result.get("is_error"):  # API / quota / auth failures: retry, never score
-            raise BackendError(f"claude error: {str(result.get('result'))[:500]}")
-        trace = "\n\n".join(filter(None, (_render_claude_event(e) for e in events)))
-        return AgentResult(str(result.get("result", "")), trace, ok=True)
-
-
-def _render_claude_event(event: dict) -> str:
-    kind = event.get("type")
-    if kind not in ("assistant", "user"):
-        return ""
-    content = event.get("message", {}).get("content")
-    if not isinstance(content, list):
-        return f"**{kind}:** {content}" if content else ""
-    parts = []
-    for block in content:
-        btype = block.get("type")
-        if btype == "text" and block.get("text", "").strip():
-            parts.append(f"**{kind}:** {block['text'].strip()}")
-        elif btype == "thinking" and block.get("thinking", "").strip():
-            parts.append(f"**reasoning:** {block['thinking'].strip()}")
-        elif btype == "tool_use":
-            payload = json.dumps(block.get("input", {}), ensure_ascii=False, indent=1)
-            parts.append(f"**tool call `{block.get('name')}`:**\n{_block(payload)}")
-        elif btype == "tool_result":
-            out = block.get("content")
-            if isinstance(out, list):
-                out = "\n".join(str(c.get("text", c)) for c in out if isinstance(c, dict))
-            label = "tool error" if block.get("is_error") else "tool output"
-            parts.append(f"**{label}:**\n{_block(str(out))}")
-    return "\n\n".join(parts)
-
 
 class CodexBackend(CLIBackend):
     """`codex exec`: Codex has no system-prompt flag, so the system text leads the stdin prompt."""
-
-    def _complete_args(self, prompt, system, tmp):
-        return [*self.config.complete_args, *self._model_args(), "-C", str(tmp), "-"], _join(system, prompt)
-
-    def _agent_args(self, prompt, system, cwd, tmp):
-        return [*self.config.agent_args, *self._model_args(), "-C", str(cwd), "-"], _join(system, prompt)
-
-    def _parse_complete(self, stdout):
-        return self._parse_agent(stdout).final_text
-
-    def _parse_agent(self, stdout):
-        events = _json_lines(stdout)
-        if not events:
-            raise BackendError(f"codex returned no JSON events: {stdout[:300]!r}")
-        failed = next((e for e in events if e.get("type") == "turn.failed"), None)
-        items = [e["item"] for e in events if e.get("type") == "item.completed" and isinstance(e.get("item"), dict)]
-        messages = [i.get("text", "") for i in items if i.get("type") == "agent_message"]
-        trace = "\n\n".join(filter(None, (_render_codex_item(i) for i in items)))
-        if failed or not any(e.get("type") == "turn.completed" for e in events):
-            error = (failed or {}).get("error")
-            message = error.get("message") if isinstance(error, dict) else error
-            raise BackendError(f"codex error: {str(message or 'turn did not complete')[:500]}")
-        return AgentResult(messages[-1] if messages else "", trace, ok=True)
-
-
-def _join(system: str | None, prompt: str) -> str:
-    return f"{system.strip()}\n\n---\n\n{prompt}" if system else prompt
-
-
-def _render_codex_item(item: dict) -> str:
-    itype = item.get("type")
-    if itype == "agent_message":
-        return f"**assistant:** {item.get('text', '').strip()}"
-    if itype == "reasoning":
-        return f"**reasoning:** {item.get('text', '').strip()}"
-    if itype == "command_execution":
-        return (f"**tool call `shell`:**\n{_block(str(item.get('command')))}\n\n"
-                f"**tool output (exit {item.get('exit_code')}):**\n{_block(str(item.get('aggregated_output', '')))}")
-    if itype == "error":
-        return ""  # CLI warnings (hooks, model metadata) are not part of the agent's trajectory
-    payload = {k: v for k, v in item.items() if k != "id"}
-    return f"**{itype}:**\n{_block(json.dumps(payload, ensure_ascii=False, indent=1))}"
 
 
 BACKENDS = {"claude": ClaudeBackend, "codex": CodexBackend}
