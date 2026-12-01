@@ -131,11 +131,15 @@ def _parse_claude(mode: str, stdout: str) -> Outcome:
     text = result.get("result")
     subtype = _str(result.get("subtype"))
     error = None
-    failed = result.get("is_error") is True or subtype.startswith("error_max_budget")  # not "false" (a string)
+    errors = result.get("errors")  # error_during_execution and the other error_* results
+    errors = [e for e in errors if isinstance(e, str) and e.strip()] if isinstance(errors, list) else []
+    flag = result.get("is_error")
+    # the flag decides when it is a boolean; a malformed one ("false", "true") never hides a failure the
+    # subtype (error_during_execution, ...) or the errors list names, nor turns a success into one
+    failed = flag is True or (flag is not False and (subtype.startswith("error") or bool(errors))) \
+        or subtype.startswith("error_max_budget")
     if failed or (mode == "complete" and not isinstance(text, str)):  # API / quota / auth failures
         api = next((a for a in map(_api_error, reversed(events)) if a), None)
-        errors = result.get("errors")  # error_during_execution and the other error_* results
-        errors = [e for e in errors if isinstance(e, str) and e.strip()] if isinstance(errors, list) else []
         message = _str(text).strip() or "; ".join(errors) or (api[1] if api else "")
         status = result.get("api_error_status")
         error = classify(message[:500], api[0] if api else None, status if _number(status) else None, subtype)

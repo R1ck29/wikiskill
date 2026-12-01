@@ -4,6 +4,7 @@ A scripted stand-in for `claude` / `codex` answers `--version`, rejects chosen a
 CLIs do, and prints one planned output per model call (the outputs are the measured ones of test_agent_cli).
 """
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -425,6 +426,84 @@ class FailureKindTest(ScriptedCLITestCase):
         self.assertEqual(backends.redact(f"claude returned non-JSON output: {leaf!r}", values),
                          "claude returned non-JSON output: '[hidden]'")
 
+    def run_check(self, path, kind="claude"):
+        """Ordinary `check` (one model call): (exit code, everything it showed, stderr alone)."""
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                self.assertLogs("wikiskill.backends", "DEBUG") as logs:
+            backends.log.debug("start")  # assertLogs needs one record when nothing is retried
+            code = cli.main(["check", "--backend", kind, "--backend-config", str(path)])
+        return code, out.getvalue() + err.getvalue() + "\n".join(logs.output), err.getvalue()
+
+    def test_a_parsed_override_or_a_basic_credential_a_wrapper_echoes_is_never_shown(self):
+        """Second re-review of 0.12.0: codex -c key="value" echoed as the bare parsed value, and Basic auth."""
+        token = "gw-DUMMY-cred-0123456789abcdef"
+        literal = "lit-DUMMY-cred-9876543210"
+        override = f'model_providers.gw.experimental_bearer_token="{token}"'
+        complete_args = list(backends.DEFAULTS["codex"]["complete_args"]) + [
+            "-c", override, "-c", f"model_providers.gw.query_params.key='{literal}'"]
+        path = self.root / "backend.json"
+        path.write_text(json.dumps({"codex": {"retry_wait": 0, "retries": 0, "complete_args": complete_args}}),
+                        encoding="utf-8")
+        encoded = "Z3c6RFVNTVktcGFzcy0wMTIzNDU2Nzg5"  # base64 of a dummy user:password
+        echoes = {
+            "parsed": f'Error: failed to apply config override: unexpected value "{token}" for model_providers.gw\n',
+            "literal": f"Error: query param rejected: {literal}\n",
+            "basic": f"gateway: 407 from proxy, sent Authorization: Basic {encoded}\n",
+        }
+        for name, stderr in echoes.items():
+            self.record.write_text("", encoding="utf-8")
+            self.plan({"stdout": "", "stderr": stderr, "exit": 1}, version="codex-cli 0.172.0")
+            code, shown, err = self.run_check(path, "codex")
+            self.assertEqual(code, cli.EXIT_ERROR, name)
+            for value in (token, literal, encoded, "DUMMY-cred", encoded[:12]):
+                self.assertNotIn(value, shown, name)
+            self.assertIn("[hidden]", err, name)
+        self.assertIn("unexpected value", backends.redact(echoes["parsed"], backends.secret_values(complete_args)))
+
+    def test_a_message_that_is_only_a_cut_piece_of_a_pinned_value_is_hidden(self):
+        """The whole 500-character diagnostic was a prefix of a long pinned value (second re-review of 0.12.0)."""
+        token, block = "", "seed"
+        while len(token) < 600:  # no repeats, so no shorter cut of it matches by chance
+            block = hashlib.sha256(block.encode()).hexdigest()
+            token += block
+        settings = json.dumps({"env": {"ANTHROPIC_CUSTOM_HEADERS": token}})
+        complete_args = list(backends.DEFAULTS["claude"]["complete_args"]) + ["--settings", settings]
+        path = self.root / "backend.json"
+        path.write_text(json.dumps({"claude": {"retry_wait": 0, "retries": 0, "complete_args": complete_args}}),
+                        encoding="utf-8")
+        failed = {"type": "result", "subtype": "error_during_execution", "is_error": True, "result": token}
+        self.plan({"stdout": json.dumps(failed), "exit": 1})
+        code, shown, err = self.run_check(path)
+        self.assertEqual(code, cli.EXIT_ERROR)
+        self.assertNotIn(token[:40], shown)
+        self.assertNotIn(token[200:240], shown)
+        self.assertIn("[hidden]", err)
+        values = backends.secret_values(complete_args)
+        for cut in (token[:500], token[-300:], token[:4]):
+            self.assertEqual(backends.redact(cut, values), "[hidden]", len(cut))
+        self.assertEqual(backends.redact(token[:3], values), token[:3])  # too short to say anything
+
+    def test_redacting_keeps_reasons_and_endpoints_readable(self):
+        """Second re-review of 0.12.0: `OAuth token: expired` became `OAuth token: [hidden]`."""
+        endpoint = "https://gateway.example.internal:8443"
+        settings = json.dumps({"apiKeyHelper": "/opt/get-key.sh", "env": {"ANTHROPIC_BASE_URL": endpoint}})
+        values = backends.secret_values(["--settings", settings])
+        self.assertNotIn(endpoint, values)  # where the gateway is says nothing about who may use it
+        self.assertNotIn("apiKeyHelper", values)  # a key name of the JSON, not a value
+        for said in ("OAuth token: expired", "OAuth token: expired · Please run /login", "api_key: invalid",
+                     "credentials: missing", "Authorization: Basic", "password=required",
+                     f"API Error: Unable to connect to API ({endpoint}): ECONNREFUSED"):
+            self.assertEqual(backends.redact(said, values), said)
+        self.assertEqual(backends.redact("token: 3f9a77c01b2e"), "token: [hidden]")  # a value, not a reason
+        for value in ("AbCdEfGhIjKlMnOpQr", "letmein", "abcdefgh"):  # a letters-only value is still a value
+            self.assertEqual(backends.redact(f"password: {value}"), "password: [hidden]", value)
+            self.assertEqual(backends.redact(f"api_key={value} failed"), "api_key=[hidden] failed", value)
+        self.assertEqual(backends.redact("Authorization: Basic dXNlcjpwYXNzd29yZA=="), "Authorization: [hidden]")
+        self.assertEqual(backends.redact("proxy wants basic dXNlcjpwYXNzd29yZA=="), "proxy wants [hidden]")
+        path = endpoint + "/services/T000/B000/XXXXXXXX"  # a path may itself be the secret (a webhook)
+        self.assertIn(path, backends.secret_values(["--settings", json.dumps({"env": {"HOOK": path}})]))
+
     def test_a_failure_the_output_names_comes_before_stderr(self):
         mixed = {"stdout": json.dumps(CLAUDE_AUTH_RESULT), "stderr": "error: unknown option '--x'\n", "exit": 1}
         self.plan(mixed)
@@ -530,6 +609,36 @@ class FailureKindTest(ScriptedCLITestCase):
         with self.assertRaises(backends.StoppedError):  # and the gate is closed
             backends.run_process([sys.executable, "-c", "pass"], "", self.root, 10)
 
+    def test_the_first_failure_survives_a_sibling_the_closed_gate_refuses(self):
+        """Second re-review of 0.12.0: a sibling's StoppedError replaced the usage limit, so `improve` did not
+        pause. Synchronized: the sibling starts its CLI right after the gate closed, before the first worker
+        could record its failure in the old order."""
+        (self.root / "files").mkdir()
+        suite = Suite("s", self.root, "d", "{skill_section}", {"type": "exact"}, 1.0, False, self.root / "t",
+                      self.root / "files", ())
+        gate_closed = threading.Event()
+
+        class Agent:
+            name = "scripted"
+
+            def run_agent(self, prompt, system, cwd):
+                if "q0" in prompt:
+                    raise UsageLimitReached("the usage limit of `codex` is reached")
+                gate_closed.wait(5)
+                backends.run_process([sys.executable, "-c", "pass"], "", cwd, 10)  # refused: StoppedError
+                return AgentResult("<answer>1</answer>", "", ok=True)
+
+        def refuse(real=backends.refuse_new_runs):
+            real()
+            if not gate_closed.is_set():  # the first worker: give the sibling every chance to record first
+                gate_closed.set()
+                sys._getframe(1).f_locals["stop"].wait(1)
+
+        tasks = [Task("t0", "train", "q0", answer="1"), Task("t1", "train", "q1", answer="1")]
+        with mock.patch("wikiskill.rollout.refuse_new_runs", refuse), self.assertRaises(BudgetExceeded) as caught:
+            run_tasks(Agent(), suite, tasks, [], self.root / "stage", workers=2)
+        self.assertIsInstance(caught.exception, UsageLimitReached)  # what `improve` pauses on
+
     def test_a_usage_limit_stops_like_a_spent_budget_and_is_not_counted(self):
         self.plan({"stdout": lines(CODEX_LIMIT_STREAM), "exit": 1}, version="codex-cli 0.169.0")
         budget = Budget(self.root / "spend.json", 1.0)
@@ -576,6 +685,39 @@ class FailureKindTest(ScriptedCLITestCase):
             self.backend(retries=1).complete("x")
         self.assertTrue(caught.exception.retryable)
         self.assertEqual(len(self.calls()), 2)
+
+    def test_a_retry_hint_never_turns_billing_or_a_usage_limit_into_a_retry(self):
+        """Second re-review of 0.12.0: both were `unknown` and called the CLI twice."""
+        self.plan({"stdout": lines(turn_failed("Workspace out of credits. Retry after 2 seconds.")), "exit": 1},
+                  CODEX_OK, version="codex-cli 0.172.0")
+        with self.assertRaises(BackendError) as caught:
+            self.backend("codex", retries=1).complete("x")
+        self.assertEqual(caught.exception.kind, "billing")
+        self.assertEqual(len(self.calls()), 1)
+        self.record.write_text("", encoding="utf-8")
+        self.plan({"stdout": lines(turn_failed("You've hit your usage limit. Try again in 30 seconds.")), "exit": 1},
+                  CODEX_OK, version="codex-cli 0.172.0")
+        with self.assertRaises(UsageLimitReached):  # `improve` pauses
+            self.backend("codex", retries=1).complete("x")
+        self.assertEqual(len(self.calls()), 1)
+        self.record.write_text("", encoding="utf-8")
+        self.plan({"stdout": lines(turn_failed("HTTP 429: quota exceeded for tokens per minute. Retry after 2 "
+                                               "seconds")), "exit": 1}, CODEX_OK, version="codex-cli 0.172.0")
+        self.assertEqual(self.backend("codex", retries=1).complete("x"), "OK")  # a generic quota: retried
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_a_failed_result_with_a_malformed_flag_is_never_the_answer(self):
+        """Second re-review of 0.12.0: complete() returned "Not logged in" as the model's answer."""
+        failed = {"type": "result", "subtype": "error_during_execution", "is_error": "true",
+                  "errors": ["Not logged in"], "result": "Not logged in"}
+        self.plan({"stdout": json.dumps(failed), "stderr": "Not logged in · Please run /login\n", "exit": 1})
+        with self.assertRaises(BackendError) as caught:
+            self.backend(retries=2).complete("x")
+        self.assertEqual(caught.exception.kind, "auth")
+        self.assertEqual(len(self.calls()), 1)
+        self.record.write_text("", encoding="utf-8")
+        self.plan({"stdout": json.dumps({"type": "result", "is_error": "false", "result": "OK"})})
+        self.assertEqual(self.backend(retries=0).complete("x"), "OK")  # a success with a malformed flag stays one
 
     def test_reaching_the_cost_cap_inside_one_call_is_a_spent_budget(self):
         capped = {"type": "result", "subtype": "error_max_budget_usd", "is_error": True, "total_cost_usd": 0.75}

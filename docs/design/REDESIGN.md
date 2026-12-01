@@ -211,8 +211,8 @@ RETRYABLE: frozenset[str]; FATAL: frozenset[str]                         # 下�
 | 種類 | 意味 | やり直す | 実行全体を止める | 見分け方 |
 |---|---|---|---|---|
 | `auth` | 未ログイン・認証切れ | × | ○ | claude: assistant の `error` が `authentication_failed` など、文面 `Not logged in`・`/login`・`Invalid API key`・`OAuth`、状態 401/403。codex: `401`・`Unauthorized`・`login` |
-| `usage_limit` | 契約の利用上限（リセット時刻まで待つしかない） | × | ○ | 文面 `usage limit`・`hit your … limit`・`limit will reset`（M3・M6）。**状態 429 より先に文面で判定する**。汎用の `limit reached` は一時的な 429（`rate limit reached`）にも当たるので使わない。短い時間枠の文面（`rate limit`・`per minute`・`retry after 2 seconds` など）があれば、`usage_limit` にも `billing` にもしない |
-| `billing` | 残高不足・請求の問題・所有者や管理者が設定した支出上限 | × | ○ | `billing_error`、`Credit balance`。codex 0.172.0 の `out of credits`・`spend cap`・`spend limit`・`Check your plan and billing details`（`codex-rs/protocol/src/error.rs`）、OpenAI の `insufficient_quota`。単なる `quota exceeded` は使わない（`quota exceeded for tokens per minute` は一時的な 429）。**`usage_limit` より先に判定する** |
+| `usage_limit` | 契約の利用上限（リセット時刻まで待つしかない） | × | ○ | 文面 `usage limit`・`hit your … limit`・`limit will reset`（M3・M6）。**状態 429 より先に文面で判定する**。汎用の `limit reached` は一時的な 429（`rate limit reached`）にも当たるので使わない。上限を名指しした文面（`usage limit`・`5-hour limit`・`hit your … limit`。`hit your rate limit` は除く）は、`Try again in 30 seconds` のような再試行の目安があっても `usage_limit`。名指しのない `limit reached · resets …` は、短い時間枠の文面（`rate limit`・`per minute`・`retry after 2 seconds` など）があれば `usage_limit` にしない |
+| `billing` | 残高不足・請求の問題・所有者や管理者が設定した支出上限 | × | ○ | `billing_error`、`Credit balance`。codex 0.172.0 の `out of credits`・`spend cap`・`spend limit`・`Check your plan and billing details`（`codex-rs/protocol/src/error.rs`）、OpenAI の `insufficient_quota`。単なる `quota exceeded` は使わない（`quota exceeded for tokens per minute` は一時的な 429）。これらの文面は再試行の目安（`Retry after 2 seconds`）があっても `billing`。**`usage_limit` より先に判定する** |
 | `cost_cap` | 1 回の費用の上限（`--max-budget-usd`）に達した | × | ○（Budget の上限として扱う） | claude の `subtype` が `error_max_budget_usd` |
 | `bad_option` | CLI が引数を受け付けない（版の違い） | 版を調べ直して 1 回だけ | 直らなければ ○ | 0 以外で終了し、出力が失敗を名指ししていないとき、stderr に `unknown option`・`unexpected argument`・`unrecognized`（標準出力にバナーがあっても stderr を見る） |
 | `old_version` | 版は読めたが、自動の引数に要るもの（`REQUIRED`、claude の `--safe-mode`）が無い | × | ○ | 呼び出し側（`backends.base_args`）が、呼び出す前に付ける |
@@ -248,8 +248,11 @@ RETRYABLE: frozenset[str]; FATAL: frozenset[str]                         # 下�
 - **固定**: 設定ファイルに書いたとき、または Python から `BackendConfig` に `complete_args` / `agent_args` を渡したとき（省略は `None`）。
   0.11.0 と同じく**書いたとおりに丸ごと使い**、版に合わせた調整（道具の禁止の追加・`--max-budget-usd`）は行わない。
   古い設定ファイルはそのまま動く。固定した引数は `check` に表示しない（claude の `--settings` の JSON に秘密を書けるため）。
-  CLI やラッパーが失敗時にその値（JSON の中の文字列も）を出力し返しても、例外の文面・再試行のログ・`check` のエラーでは
-  `[hidden]` に置き換える（`backends.redact`。失敗の種類は置き換える前の文面で決める）。設定ファイルに引数のキーを書くなら配列で、
+  CLI やラッパーが失敗時にその値（JSON の中の文字列、codex の `-c key="value"` を解析した後の値と引用符の中の文字列、
+  `Bearer`・`Basic` の後の資格情報も）を出力し返しても、例外の文面・再試行のログ・`check` のエラーでは `[hidden]` に置き換える
+  （`backends.redact`。失敗の種類は置き換える前の文面で決める）。文面の端で切れた一部や、文面全体がその値の切れ端（4 文字以上）
+  であるときも隠す。一方、ホストとポートだけの URL（接続先）は隠さず、`token: expired` のようにラベルの後ろの理由を表す単語
+  （`expired`・`invalid`・`missing` など決まった語）は残す（それ以外の値は隠す）。設定ファイルに引数のキーを書くなら配列で、
   `null` などは設定エラー（`null` を「自動」と読むと、気づかないまま `bypassPermissions` になるため）。
 
 **版の判定。** `CLIBackend.detect()` が `<command> --version` をバックエンドのインスタンスごとに 1 回実行して `CliInfo` を得る
@@ -276,7 +279,9 @@ BudgetExceeded(RuntimeError)              # 今までどおり。cost_cap（1 �
 - `retryable` な失敗だけを `retries` 回やり直す。待ち方は今までと同じ（`retry_wait × 回数`）。`retries` は 0 以上の整数でなければ
   設定エラーにし、やり直しは `range` の回数で区切る（引数を拒まれて版を調べ直したときだけ、もう 1 巡する）。
 - `fatal` な失敗は `run_agent` が `infra_error` に包まずに送出する。並列のロールアウトでは、例外を出したワーカーがその場で
-  新しい CLI の開始を止め（`refuse_new_runs`）、まだ始まっていないタスクは始めない。親は最初の例外を送出し、実行中の CLI を止める。
+  新しい CLI の開始を止め（`refuse_new_runs`）、まだ始まっていないタスクは始めない。最初の例外の記録とゲートを閉じることは同じロックの中で行い、
+  その後でほかのワーカーに停止を知らせる（閉じたゲートに拒まれたワーカーの `StoppedError` が、最初の `UsageLimitReached` などを置き換えない）。
+  親は最初の例外を送出し、実行中の CLI を止める。
 - 利用上限（`UsageLimitReached`）は `BudgetExceeded` の一種にする。`improve` はすでに `BudgetExceeded` を「今日は止めて、続きは次回」と扱っている
   （`cli.py:357-359`）ので、同じ経路で止まり、完了した段階は残る。
 - CLI がモデルを動かす前に拒んだ呼び出し（`fatal` な失敗）は `unpriced_calls` に数えない（codex が上限で失敗しただけで「費用を報告しない CLI は 1 日 1 回」に当たるのを防ぐ）。
@@ -371,7 +376,8 @@ v1 のまま。足すのは `wiki/archive/`・`wiki/lint.json` と `spend.json` 
 
 - claude: `--output-format json` の 1 つのオブジェクトと、`stream-json` の行。`result` イベント（`result`・`is_error`・`subtype`・`terminal_reason`・`api_error_status`・
   `total_cost_usd`・`usage`・`modelUsage`・`num_turns`・`credential_expires_at`）、`assistant` / `user` の内容ブロック（text・thinking・tool_use・tool_result）、
-  `system/init`・`system/api_retry`・`rate_limit_event`。知らないイベントと知らない項目は無視する（M5）。
+  `system/init`・`system/api_retry`・`rate_limit_event`。知らないイベントと知らない項目は無視する（M5）。`is_error` が真偽値でない
+  （`"true"`・`"false"` という文字列など）ときは、失敗を表す `subtype`（`error_during_execution` など）か `errors` があれば失敗とし、なければ成功とする。
 - codex: `--json` の行。`item.completed`（agent_message・reasoning・command_execution・file_change・mcp_tool_call・error ほか）、`turn.completed`（`usage`）、`turn.failed`、`error`。
 - 途中で切れた出力（結果のイベントが無い、JSON でない行が混ざる）を例外にせず、`finished=False` として返すこと。
 - 実行記録を、正規化したイベントの列（役割・種類・本文・道具の名前と入力・出力・エラーかどうか）として返すこと。Markdown への整形は利用側でもできるが、既定の整形も用意する
@@ -388,8 +394,9 @@ v1 のまま。足すのは `wiki/archive/`・`wiki/lint.json` と `spend.json` 
 
 - 6.2 節の表の種類に分け、`retryable`（待てば直る）と `fatal`（実行全体を止める）を返すこと。
 - 判定の材料は、構造化された項目（claude の assistant イベントの `error`、`api_error_status`、`subtype`、`terminal_reason`）を先に、文面を後に使う。
-  ただし利用上限は HTTP 429 として届くので（M6）、**利用上限の文面は状態コードより先に見る**。短い時間枠の文面を含むものは
-  利用上限にも請求の問題にもしない。
+  ただし利用上限は HTTP 429 として届くので（M6）、**利用上限の文面は状態コードより先に見る**。請求の問題や上限を名指しした文面は、
+  再試行の目安が付いていてもそのまま止める。短い時間枠の文面は、どちらも名指ししていない文面（`limit reached · resets in 12 seconds`）を
+  一時的な 429 と見分けるためにだけ使う。
 - 出力が無いまま終了した場合は、終了コードと stderr から分類する（`unknown option` → `bad_option`）。
 - 分類できないものは `unknown`（やり直す）にする。新しい文面に出会っても今より悪くならないこと。
 - 文面の規則は表（正規表現と種類の組）にして、テストで実際の文面（M2・M3・M6）を固定すること。

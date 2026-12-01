@@ -61,10 +61,12 @@ CODEX_BILLING = (
     "Your API key has reached its spend limit.",
     "Your API organization has reached its spend limit.",
     "Quota exceeded. Check your plan and billing details.",
+    "Workspace out of credits. Retry after 2 seconds.",  # a retry hint never outweighs explicit billing
 )
 # ... and wording that waiting fixes: the plan's usage limit (stop, resume after the reset) or a short 429
 CODEX_USAGE = ("You’ve hit your usage limit. Try again at 4:26 AM.",
-               "You’ve hit your usage limit for gpt-x. Switch to another model now, or try again at 4:26 AM.")
+               "You’ve hit your usage limit for gpt-x. Switch to another model now, or try again at 4:26 AM.",
+               "You've hit your usage limit. Try again in 30 seconds.")  # a named plan limit, whatever the hint
 CODEX_TRANSIENT = {"429 rate limit reached": "rate_limit", "rate limit exceeded: slow down": "rate_limit",
                    # a quota over a short window passes in seconds: never billing, never a usage limit
                    "HTTP 429: quota exceeded for tokens per minute. Retry after 2 seconds": "rate_limit",
@@ -257,6 +259,12 @@ class ParseClaudeTest(unittest.TestCase):
         # a flag written as a string is not true, and 1e999 (infinity in JSON) is no count or cost
         out = parse_output("claude", "complete", '{"type": "result", "is_error": "false", "result": "OK"}')
         self.assertEqual((out.error, out.text), (None, "OK"))
+        # ... nor does a malformed flag hide a failure the subtype or the errors list names (review of 0.12.0)
+        for flag in ('"true"', '"false"', "null", "1"):
+            for named in ('"subtype": "error_during_execution"', '"errors": ["Not logged in"]'):
+                out = parse_output("claude", "complete", f'{{"type": "result", "is_error": {flag}, {named}, '
+                                                         f'"result": "Not logged in"}}')
+                self.assertEqual(out.error.kind if out.error else None, "auth", (flag, named))
         out = parse_output("claude", "agent", '{"type": "result", "is_error": false, "result": "OK", '
                                               '"total_cost_usd": 1e999, "usage": {"input_tokens": 1e999, '
                                               '"output_tokens": 3}, "api_error_status": 1e999}')

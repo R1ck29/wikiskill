@@ -122,12 +122,13 @@ def run_tasks(backend: Any, suite: Suite, tasks: list[Task], skills: list[tuple[
         try:
             result = run_task(backend, suite, task, system, stage_dir / task.id)
         except BaseException as e:
-            # close the gate of new CLI processes first: a worker that sees `stop` never starts one after it
-            # (also for a task another worker just picked; the parent stops the running ones)
-            refuse_new_runs()
+            # record the failure and close the gate of new CLI processes under one lock, then publish `stop`:
+            # a sibling the closed gate refuses (StoppedError) comes second and never replaces this failure,
+            # and a worker that sees `stop` never starts a CLI after it (the parent stops the running ones)
             with error_lock:
-                if not stop.is_set():
+                if not first_error:
                     first_error.append(e)
+                    refuse_new_runs()
                     stop.set()
             raise
         done[task.id] = result

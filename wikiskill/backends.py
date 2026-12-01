@@ -77,15 +77,27 @@ HIDDEN = "[hidden]"  # what error messages show instead of a value that may be a
 _SECRET_MIN = 8  # shorter pinned values are words like "acceptEdits" (or too short to be a key)
 # secrets any CLI or wrapper may echo, also ones that never were arguments (an env var, a header)
 _SECRET_FIELD = re.compile(r"((?:token|secret|password|passwd|api[_-]?key|authorization|credentials?)"
-                           r"[\\\"']*\s*[:=]\s*[\\\"']*)(?:bearer\s+)?[^\s\\\"',}]+", re.IGNORECASE)
-_SECRET_SHAPE = re.compile(r"\b(?:sk|pk|rk)-[\w-]{8,}|\bbearer\s+[\w.~+/-]{8,}=*", re.IGNORECASE)
+                           r"[\\\"']*\s*[:=]\s*[\\\"']*)((?:bearer|basic|token|digest)\s+)?([^\s\\\"',}]+)",
+                           re.IGNORECASE)
+_SECRET_SHAPE = re.compile(r"\b(?:sk|pk|rk)-[\w-]{8,}|\b(?:bearer|basic)\s+[\w.~+/-]{8,}=*", re.IGNORECASE)
+# what a CLI says after `token:` about the value instead of the value itself (kept, it is the diagnosis)
+_REASONS = frozenset({"expired", "invalid", "missing", "required", "revoked", "malformed", "rejected", "denied",
+                      "unauthorized", "incorrect", "unknown", "empty", "none", "null", "undefined", "unset",
+                      "absent", "not", "failed", "refused", "wrong", "bad", "disabled", "unsupported",
+                      "bearer", "basic", "digest"})  # a scheme with nothing after it
+# the parts of a pinned TOML override (codex -c key="value") a CLI echoes after parsing it
+_ASSIGNMENT = re.compile(r"^[\w.\-\"']+\s*=\s*(.+)$", re.DOTALL)
+_QUOTED = re.compile(r"\"((?:[^\"\\]|\\.)*)\"|'([^']*)'")
+_SCHEME = re.compile(r"(?:bearer|basic|token|digest)\s+(\S+)", re.IGNORECASE)  # "Bearer <credential>"
+_ENDPOINT = re.compile(r"https?://[\w.\-]+(?::\d+)?/?")  # a bare host (and port): where, not who
 
 
 def secret_values(args: list[str]) -> tuple[str, ...]:
     """What of `args` (arguments a config pins) an error message may not show, longest first.
 
-    Every value of 8 characters or more (not the option names, not the words of the automatic arguments),
-    the strings inside a JSON value (claude's --settings holds env vars), and their JSON-escaped forms."""
+    Every value of 8 characters or more (not the option names, not the words of the automatic arguments,
+    not a bare endpoint), the strings inside a JSON value (claude's --settings holds env vars), the value of
+    a TOML override (codex -c key="value") and the strings quoted in it, and their escaped forms."""
     safe = {arg for kind in agent_cli.KINDS for mode in agent_cli.MODES
             for info in (agent_cli.unknown(kind), agent_cli.CliInfo(kind, (999,)))
             for arg in agent_cli.base_args(kind, mode, info)}
@@ -94,12 +106,30 @@ def secret_values(args: list[str]) -> tuple[str, ...]:
         value = arg.split("=", 1)[1] if arg.startswith("-") and "=" in arg else "" if arg.startswith("-") else arg
         if len(value) < _SECRET_MIN or value in safe:
             continue
-        found = [value]
-        with contextlib.suppress(ValueError):
-            found += _json_strings(json.loads(value))
-        values.update(v for text in found if len(text) >= _SECRET_MIN
+        values.update(v for text in _parts(value) if len(text) >= _SECRET_MIN and not _ENDPOINT.fullmatch(text)
                       for v in (text, json.dumps(text)[1:-1], repr(text)[1:-1]))
     return tuple(sorted(values, key=len, reverse=True))
+
+
+def _parts(value: str) -> list[str]:
+    """`value` and what a CLI may echo of it once parsed: JSON string leaves, a TOML value and its strings,
+    and the credential after an authorization scheme ("Bearer <credential>")."""
+    found = [value]
+    with contextlib.suppress(ValueError):
+        found += _json_strings(json.loads(value))
+    assignment = _ASSIGNMENT.match(value)
+    if assignment:
+        found.append(assignment.group(1).strip())
+        for match in _QUOTED.finditer(assignment.group(1)):
+            basic, literal = match.groups()
+            if literal is not None:
+                found.append(literal)
+            else:
+                try:
+                    found.append(json.loads(f'"{basic}"'))  # a TOML basic string escapes like JSON
+                except ValueError:
+                    found.append(basic)
+    return found + [m.group(1) for text in found for m in [_SCHEME.match(text)] if m]
 
 
 def _json_strings(data: Any) -> list[str]:
@@ -112,19 +142,28 @@ def _json_strings(data: Any) -> list[str]:
 def redact(text: str, values: tuple[str, ...] = ()) -> str:
     """`text` (what a CLI said) with `values` and anything shaped like a secret replaced by HIDDEN.
 
-    agent_cli cuts long messages, so a value may also be cut at either end of `text`: that part goes too."""
+    agent_cli cuts long messages, so a value may also be cut at either end of `text`, or `text` may be
+    nothing but a cut piece of it: that part goes too. A reason word after a label such as `token:`
+    ("expired", "invalid") stays; any other value after it goes."""
     for value in values:
         text = text.replace(value, HIDDEN)
-        for size in range(min(len(value), len(text)) - 1, 3, -1):
+        for size in range(min(len(value) - 1, len(text)), 3, -1):
             if text.endswith(value[:size]):
                 text = text[:-size] + HIDDEN
                 break
-        for size in range(min(len(value), len(text)) - 1, 3, -1):
+        for size in range(min(len(value) - 1, len(text)), 3, -1):
             if text.startswith(value[-size:]):
                 text = HIDDEN + text[size:]
                 break
-    text = _SECRET_FIELD.sub(lambda m: m.group(1) + HIDDEN, text)
+    text = _SECRET_FIELD.sub(_hide_field, text)
     return _SECRET_SHAPE.sub(HIDDEN, text)
+
+
+def _hide_field(match: re.Match) -> str:
+    label, scheme, said = match.groups()
+    if said == HIDDEN or (not scheme and said.lower().rstrip(".;:!") in _REASONS):
+        return match.group(0)  # already hidden, or a reason such as "token: expired"
+    return label + HIDDEN  # the scheme goes too: "Basic" says how to read what follows
 
 
 class BackendError(RuntimeError):
