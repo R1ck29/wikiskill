@@ -116,6 +116,15 @@ class FailureTest(FakeCLITestCase):
         self.assertTrue(result.infra_error)
         self.assertEqual(len(self.calls()), 6)  # 3 attempts each
 
+    def test_a_crash_without_output_is_never_counted_as_a_call_without_costs(self):
+        budget = Budget(Path(self.tmp.name) / "spend.json", 1.0)
+        config_path = Path(self.tmp.name) / "backend.json"
+        config_path.write_text(json.dumps({"codex": {"retries": 0}}), encoding="utf-8")
+        backend = make_backend("codex", config_path=config_path, budget=budget)
+        with mock.patch.dict(os.environ, {"FAKE_CLI_SILENT": "1", "FAKE_CLI_EXIT": "1"}):
+            self.assertTrue(backend.run_agent("x", None, self.workdir).infra_error)
+        self.assertEqual(budget.today()["unpriced_calls"], 0)
+
     def test_empty_codex_message_is_a_normal_result(self):
         with mock.patch.dict(os.environ, {"FAKE_CLI_REPLY": "__EMPTY__"}):  # Windows drops empty env vars
             result = make_backend("codex").run_agent("x", None, self.workdir)
@@ -264,7 +273,7 @@ class BudgetTest(FakeCLITestCase):
         budget.start_run()
         backend = make_backend("claude", budget=budget)
         backend.config = replace(backend.config, retries=0)
-        backend._run = lambda *a: '{"type": "assistant"}\nplain text\n'  # killed mid-stream: no result event
+        backend._run = lambda *a: (-9, '{"type": "assistant"}\nplain text\n', "")  # killed mid-stream: no result
         self.assertTrue(backend.run_agent("a", None, self.workdir).infra_error)
         self.assertEqual((budget.today()["usd"], budget.today()["unpriced_calls"]), (0.0, 0))
         self.assertIsNone(budget.blocked())

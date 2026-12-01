@@ -4,8 +4,9 @@ claude: `--output-format json` prints one result object, `stream-json` one event
         (assistant / user messages with content blocks, system events, and a final result event).
 codex:  `exec --json` prints one event per line (item.completed, turn.completed, turn.failed, error).
 
-Events and fields these functions do not know are skipped, so a newer CLI that adds some still parses.
-Nothing here raises on bad output: a cut-off or empty stream comes back as an `incomplete` error.
+Events and fields these functions do not know are skipped, so a newer CLI that adds some still parses,
+and a known field of another type than expected counts as missing. Nothing here raises on bad output:
+a cut-off or empty stream comes back as an `incomplete` error.
 """
 from __future__ import annotations
 
@@ -68,6 +69,10 @@ def _int(data: Any, key: str) -> int:
     return int(value) if _number(value) else 0
 
 
+def _str(value: Any) -> str:
+    return value if isinstance(value, str) else ""
+
+
 def _block(text: str) -> str:
     fence = "````" if "```" in text else "```"
     return f"{fence}\n{text.rstrip()}\n{fence}"
@@ -83,6 +88,22 @@ def _claude_events(stdout: str) -> list[dict]:
     return [e for e in items if isinstance(e, dict)]
 
 
+def _api_error(event: dict) -> tuple[str, str] | None:
+    """(category, text) of an assistant event that reports an API failure instead of a model answer."""
+    if event.get("type") != "assistant" or not (isinstance(event.get("error"), str)
+                                                 or event.get("is_api_error_message") is True):
+        return None
+    message = event.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    texts = [_str(b.get("text")) for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+    return _str(event.get("error")), " ".join(t.strip() for t in texts if t.strip())
+
+
+def _is_retry(event: dict) -> bool:
+    """Claude Code is retrying a failed API request: what came before it may still succeed."""
+    return event.get("type") == "system" and event.get("subtype") == "api_retry"
+
+
 def _parse_claude(mode: str, stdout: str) -> Outcome:
     events = _claude_events(stdout)
     init = next((e for e in events if e.get("type") == "system" and e.get("subtype") == "init"), {})
@@ -92,6 +113,10 @@ def _parse_claude(mode: str, stdout: str) -> Outcome:
     if result is None and mode == "complete" and len(events) == 1 and "result" in events[0]:
         result = events[0]  # the one object of `--output-format json`, whatever its type says
     if result is None:
+        last = next((e for e in reversed(events) if _api_error(e) or _is_retry(e)), None)
+        api = _api_error(last) if last else None  # a trailing retry event: cut off while Claude Code retried
+        if api:  # the stream ended on an explicit API error: that is the failure
+            return Outcome(trace=trace, error=classify(api[1][:500], api[0] or None), cli_version=version)
         message = (f"claude returned non-JSON output: {stdout[:300]!r}" if mode == "complete" and not events
                    else "claude stream ended without a result event")
         return Outcome(trace=trace, error=CallError("incomplete", message), cli_version=version)
@@ -103,13 +128,16 @@ def _parse_claude(mode: str, stdout: str) -> Outcome:
     meta = {key: result[key] for key in ("num_turns", "duration_ms", "subtype", "terminal_reason",
                                          "credential_expires_at") if result.get(key) is not None}
     text = result.get("result")
+    subtype = _str(result.get("subtype"))
     error = None
-    failed = result.get("is_error") or str(result.get("subtype", "")).startswith("error_max_budget")
+    failed = result.get("is_error") or subtype.startswith("error_max_budget")
     if failed or (mode == "complete" and not isinstance(text, str)):  # API / quota / auth failures
-        category = next((e["error"] for e in reversed(events)
-                         if e.get("type") == "assistant" and isinstance(e.get("error"), str)), None)
+        api = next((a for a in map(_api_error, reversed(events)) if a), None)
+        errors = result.get("errors")  # error_during_execution and the other error_* results
+        errors = [e for e in errors if isinstance(e, str) and e.strip()] if isinstance(errors, list) else []
+        message = _str(text).strip() or "; ".join(errors) or (api[1] if api else "")
         status = result.get("api_error_status")
-        error = classify(str(text)[:500], category, status if _number(status) else None, result.get("subtype"))
+        error = classify(message[:500], api[0] if api else None, status if _number(status) else None, subtype)
     return Outcome("" if text is None else str(text), trace, usage, error, True, version, meta)
 
 
@@ -126,9 +154,9 @@ def _render_claude_event(event: dict) -> str:
         if not isinstance(block, dict):
             continue
         btype = block.get("type")
-        if btype == "text" and block.get("text", "").strip():
+        if btype == "text" and _str(block.get("text")).strip():
             parts.append(f"**{kind}:** {block['text'].strip()}")
-        elif btype == "thinking" and block.get("thinking", "").strip():
+        elif btype == "thinking" and _str(block.get("thinking")).strip():
             parts.append(f"**reasoning:** {block['thinking'].strip()}")
         elif btype == "tool_use":
             payload = json.dumps(block.get("input", {}), ensure_ascii=False, indent=1)

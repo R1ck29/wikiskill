@@ -11,12 +11,13 @@ import hashlib
 import logging
 import shutil
 import tempfile
+import threading
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from .backends import kill_all_running, reset_stop
+from .backends import kill_all_running, refuse_new_runs, reset_stop
 from .config import Suite, Task
 from .scoring import Outcome, extract_answer
 from .skills import render_skill_section
@@ -104,12 +105,29 @@ def run_task(backend: Any, suite: Suite, task: Task, system: str, out_dir: Path)
 
 def run_tasks(backend: Any, suite: Suite, tasks: list[Task], skills: list[tuple[str, str]],
               stage_dir: Path, workers: int) -> dict[str, RolloutResult]:
-    """Run tasks in parallel; returns {task_id: result} in task order."""
+    """Run tasks in parallel; returns {task_id: result} in task order.
+
+    The first task that raises (a login failure, a usage limit, ...) stops the rollout from its own
+    worker thread: no queued task starts after it and no new CLI process either, and the parent raises
+    that first exception once the running ones are stopped."""
     system = system_prompt(suite, skills)
     done: dict[str, RolloutResult] = {}
+    stop = threading.Event()
+    first_error: list[BaseException] = []
+    error_lock = threading.Lock()
 
-    def one(task: Task) -> RolloutResult:
-        result = run_task(backend, suite, task, system, stage_dir / task.id)
+    def one(task: Task) -> RolloutResult | None:
+        if stop.is_set():
+            return None  # a task queued before the failure: never started
+        try:
+            result = run_task(backend, suite, task, system, stage_dir / task.id)
+        except BaseException as e:
+            with error_lock:
+                if not stop.is_set():
+                    first_error.append(e)
+                    stop.set()
+            refuse_new_runs()  # at once, also for a task another worker just picked; the parent stops running ones
+            raise
         done[task.id] = result
         log.info("  [%s] %d/%d %s%s", stage_dir.name, len(done), len(tasks), task.id,
                  "" if result.ok else f" (failed: {result.error[:120]})")
@@ -120,16 +138,14 @@ def run_tasks(backend: Any, suite: Suite, tasks: list[Task], skills: list[tuple[
     futures = [pool.submit(one, task) for task in tasks]
     try:
         pending = set(futures)
-        while pending:  # short waits keep Ctrl+C responsive (also on Windows)
-            done_now, pending = wait(pending, timeout=1.0, return_when=FIRST_EXCEPTION)
-            for future in done_now:
-                future.result()  # re-raise a worker's exception right away
-    except BaseException:
-        for future in futures:
-            future.cancel()
-        kill_all_running()  # running CLIs are killed and no worker may start or retry one
-        pool.shutdown(wait=True)  # returns quickly; the workspace lock is released only after this
+        while pending and not stop.is_set():  # short waits keep Ctrl+C responsive (also on Windows)
+            _, pending = wait(pending, timeout=1.0, return_when=FIRST_EXCEPTION)
+    except BaseException:  # Ctrl+C in the main thread
+        _abandon(pool, futures)
         raise
+    if stop.is_set():
+        _abandon(pool, futures)
+        raise first_error[0]  # the first failure, not one it caused in the other workers
     pool.shutdown(wait=True)
     results = [f.result() for f in futures]
     failed = [r.task_id for r in results if r.infra_error]
@@ -138,6 +154,13 @@ def run_tasks(backend: Any, suite: Suite, tasks: list[Task], skills: list[tuple[
             f"{len(failed)} task(s) failed because the CLI failed ({', '.join(failed[:10])}); "
             "completed tasks are cached, so run the same command again to retry only these")
     return {r.task_id: r for r in results}
+
+
+def _abandon(pool: ThreadPoolExecutor, futures: list) -> None:
+    for future in futures:
+        future.cancel()
+    kill_all_running()  # running CLIs are killed and no worker may start or retry one
+    pool.shutdown(wait=True)  # returns quickly; the workspace lock is released only after this
 
 
 def format_trace(task: Task, result: RolloutResult, outcome: Outcome) -> str:

@@ -10,14 +10,26 @@ import os
 import stat
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ALL_COMPLETED, wait
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from tests.test_agent_cli import CLAUDE_AUTH_RESULT, CODEX_LIMIT_STREAM, lines
+from tests.test_agent_cli import CLAUDE_AUTH_RESULT, CODEX_LIMIT_STREAM, lines, turn_failed
 from wikiskill import backends, cli
-from wikiskill.backends import BackendError, Budget, BudgetExceeded, UsageLimitReached, make_backend
-from wikiskill.config import Suite, Task
+from wikiskill.backends import (
+    AgentResult,
+    BackendConfig,
+    BackendError,
+    Budget,
+    BudgetExceeded,
+    ClaudeBackend,
+    UsageLimitReached,
+    make_backend,
+)
+from wikiskill.config import ConfigError, Suite, Task
 from wikiskill.rollout import run_tasks
 
 SCRIPT = r'''
@@ -31,10 +43,12 @@ with open(plan["record"], encoding="utf-8") as f:
 with open(plan["record"], "a", encoding="utf-8") as f:
     f.write(json.dumps(args) + "\n")
 if args == ["--version"]:
+    sys.stderr.write(plan.get("version_stderr", ""))
     print(plan.get("version", "no version here"))
-    sys.exit(0)
+    sys.exit(plan.get("version_exit", 0))
 for flag in plan.get("reject", []):
     if flag in args:
+        sys.stdout.write(plan.get("banner", ""))
         sys.stderr.write("error: unknown option '%s'\n" % flag)
         sys.exit(1)
 out = plan["outputs"][min(calls, len(plan["outputs"]) - 1)]
@@ -81,8 +95,9 @@ class ScriptedCLITestCase(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.addCleanup(backends.reset_stop)
 
-    def plan(self, *outputs, version=NEW_CLAUDE, reject=()):
-        plan = {"record": str(self.record), "outputs": list(outputs), "version": version, "reject": list(reject)}
+    def plan(self, *outputs, version=NEW_CLAUDE, reject=(), **extra):
+        plan = {"record": str(self.record), "outputs": list(outputs), "version": version, "reject": list(reject),
+                **extra}
         (self.root / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
 
     def calls(self, versions=False):
@@ -156,6 +171,71 @@ class DetectTest(ScriptedCLITestCase):
         self.assertIn("agent arguments (chosen for this version)", out.getvalue())
         self.assertEqual(self.calls(), [])  # --no-call: the model is not called
 
+    def test_check_never_shows_arguments_from_a_config_or_what_a_wrapper_printed(self):
+        """claude's --settings takes inline JSON with env vars (gateway keys); check output gets pasted around."""
+        secret = "sk-gateway-DO-NOT-PRINT"
+        settings = json.dumps({"env": {"ANTHROPIC_AUTH_TOKEN": secret}})
+        self.plan(OK, version=f"wrapper banner {secret}")
+        path = self.root / "backend.json"
+        path.write_text(json.dumps({"claude": {"agent_args": DOC_AGENT_ARGS + ["--settings", settings]}}),
+                        encoding="utf-8")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["check", "--no-call", "--backend-config", str(path)])
+        self.assertEqual(code, 0)
+        self.assertNotIn(secret, out.getvalue() + err.getvalue())
+        self.assertIn("agent arguments: set by the backend config, used as written (not shown)", out.getvalue())
+        self.assertIn("complete arguments (defaults): -p --safe-mode", out.getvalue())  # the defaults are shown
+        self.assertIn("version: claude (version unknown)", out.getvalue())
+
+    def test_only_a_version_command_that_succeeded_counts(self):
+        self.plan(OK, version=NEW_CLAUDE, version_exit=1)  # a wrapper that prints a version and fails
+        self.assertIsNone(self.backend().detect().version)
+        self.plan(OK, version="", version_stderr=NEW_CLAUDE + "\n")  # the version on stderr alone
+        self.assertEqual(self.backend().detect().version, (2, 1, 325))
+        self.plan(OK, version=NEW_CLAUDE, version_stderr="warning: an old Node.js\n")  # a warning on the other one
+        self.assertEqual(self.backend().detect().version, (2, 1, 325))
+
+    def test_a_claude_without_safe_mode_is_refused_before_any_call(self):
+        """0.11.0 stopped at `unknown option '--safe-mode'`; a newer wikiskill may not run it with the user's
+        hooks and MCP servers instead."""
+        self.plan(OK, version=OLD_CLAUDE)
+        backend = self.backend()
+        backend.detect()
+        for call in (lambda: backend.complete("x"), lambda: backend.run_agent("task", None, self.workdir)):
+            with self.assertRaises(BackendError) as caught:
+                call()
+            self.assertEqual((caught.exception.kind, caught.exception.fatal), ("old_version", True))
+            self.assertIn("--safe-mode", str(caught.exception))
+            self.assertIn("update `claude`", str(caught.exception))
+            self.assertIn("backend config", str(caught.exception))
+        self.assertEqual(self.calls(), [])
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["check", "--no-call"])
+        self.assertEqual(code, cli.EXIT_CONFIG)
+        self.assertIn("agent arguments: none for this version", out.getvalue())
+        self.assertIn("update `claude`", err.getvalue())
+        # arguments the user wrote for that version are theirs to choose
+        pinned = self.backend(complete_args=["-p", "--output-format", "json"], agent_args=["-p"])
+        pinned.detect()
+        self.assertIsNone(pinned.unsupported())
+        self.assertEqual(pinned.complete("x"), "OK")
+
+    def test_a_cost_cap_is_rounded_down_and_too_little_left_stops_before_the_call(self):
+        self.plan(OK)
+        budget = Budget(self.root / "spend.json", 1.0)
+        budget.add(0.701)
+        backend = self.backend(budget=budget)
+        backend.detect()
+        backend.complete("x")
+        self.assertEqual(self.calls()[-1][-2:], ["--max-budget-usd", "0.29"])  # 0.299 left: never rounded up
+        budget.add(0.046)  # 0.004 left after the call's 0.25: less than the smallest cap
+        with self.assertRaises(BudgetExceeded) as caught:
+            backend.complete("x")
+        self.assertIn("less than $0.01 is left", str(caught.exception))
+        self.assertEqual(len(self.calls()), 1)
+
 
 class PinnedConfigTest(ScriptedCLITestCase):
     def test_arguments_written_in_a_config_file_are_used_as_written(self):
@@ -172,8 +252,39 @@ class PinnedConfigTest(ScriptedCLITestCase):
         backend.complete("x")  # the mode the file did not write is still chosen for the version
         self.assertIn("--max-budget-usd", self.calls()[1])
         shown = "\n".join(backend.describe())
-        self.assertIn("agent arguments (set by the backend config, used as written): -p --safe-mode", shown)
+        self.assertIn("agent arguments: set by the backend config, used as written (not shown)", shown)
+        self.assertNotIn("acceptEdits", shown)
         self.assertIn("complete arguments (chosen for this version)", shown)
+
+    def test_arguments_a_python_caller_gives_are_used_as_written_as_in_0_11(self):
+        self.plan(OK)
+        lower = tuple(a if a != "bypassPermissions" else "acceptEdits"
+                      for a in backends.DEFAULTS["claude"]["agent_args"])
+        config = BackendConfig("claude", "claude", agent_args=lower, retry_wait=0)
+        self.assertEqual(config.pinned, frozenset({"agent"}))
+        self.assertEqual(config.complete_args, tuple(backends.DEFAULTS["claude"]["complete_args"]))
+        backend = ClaudeBackend(config)
+        backend.detect()
+        backend.run_agent("task", None, self.workdir)
+        self.assertEqual(self.calls()[0], list(lower))  # not replaced by bypassPermissions
+        self.assertEqual(BackendConfig("claude", "claude").pinned, frozenset())  # nothing given: chosen
+        self.assertEqual(BackendConfig("claude", "claude", complete_args=["-p"]).complete_args, ("-p",))
+        self.assertEqual(backends.load_backend_config("claude").pinned, frozenset())
+        auto = backends.load_backend_config("claude")  # changed later, as 0.11.0 callers could
+        self.assertEqual(replace(auto, agent_args=lower).pinned, frozenset({"agent"}))
+        self.assertEqual(replace(auto, retries=0).pinned, frozenset())  # other fields do not pin
+        self.assertEqual(replace(config, retries=0).pinned, frozenset({"agent"}))
+
+    def test_retries_must_be_a_whole_number_of_zero_or_more(self):
+        for bad in (-1, 1.5, True, "2", None):
+            with self.assertRaises(ConfigError, msg=repr(bad)):
+                self.backend(retries=bad)
+            with self.assertRaises(ConfigError, msg=repr(bad)):
+                BackendConfig("claude", "claude", retries=bad)
+        self.plan({"stdout": "", "exit": 1})
+        with self.assertRaises(BackendError):
+            self.backend(retries=0).complete("x")
+        self.assertEqual(len(self.calls()), 1)  # 0 retries: one call
 
     def test_the_other_config_keys_do_not_pin(self):
         self.plan(OK)
@@ -194,15 +305,54 @@ class PinnedConfigTest(ScriptedCLITestCase):
 
 
 class FailureKindTest(ScriptedCLITestCase):
-    def test_a_rejected_argument_is_tried_again_with_the_arguments_of_the_real_version(self):
+    def test_a_rejected_argument_looks_up_the_version_and_an_old_one_stops_with_advice(self):
         self.plan(OK, reject=["--safe-mode"], version=OLD_CLAUDE)
-        backend = self.backend(retries=0)  # nobody called detect(), as a library user might
-        self.assertEqual(backend.complete("x"), "OK")
-        first, second = self.calls()
-        self.assertIn("--safe-mode", first)
-        self.assertNotIn("--safe-mode", second)
+        backend = self.backend(retries=2)  # nobody called detect(), as a library user might
+        with self.assertRaises(BackendError) as caught:
+            backend.complete("x")
+        self.assertEqual(caught.exception.kind, "old_version")
+        self.assertIn("update `claude`", str(caught.exception))
+        self.assertEqual(len(self.calls()), 1)  # never run again without --safe-mode
         self.assertEqual(len(self.calls(versions=True)), 1)
         self.assertEqual(backend.cli.version, (2, 1, 100))
+
+    def test_a_rejected_argument_that_another_version_takes_is_tried_once_more(self):
+        self.plan(OK, reject=["--made-up-flag"])
+        backend = self.backend(retries=0)
+        with mock.patch.object(backends.agent_cli, "base_args",
+                               lambda kind, mode, info=None: ("-p", "--output-format", "json")
+                               + (("--made-up-flag",) if info is None or info.version is None else ())):
+            self.assertEqual(backend.complete("x"), "OK")
+        first, second = self.calls()
+        self.assertIn("--made-up-flag", first)
+        self.assertNotIn("--made-up-flag", second)
+
+    def test_a_banner_on_stdout_does_not_hide_a_rejected_argument_on_stderr(self):
+        self.plan(OK, reject=["--no-session-persistence"], banner="Welcome to the company wrapper v3\n")
+        backend = self.backend(retries=2)
+        backend.detect()
+        with self.assertRaises(BackendError) as caught:
+            backend.complete("x")
+        self.assertEqual(caught.exception.kind, "bad_option")
+        self.assertIn("unknown option '--no-session-persistence'", str(caught.exception))
+        self.assertEqual(len(self.calls()), 1)  # 0.12.0 before this fix: `incomplete`, 3 calls
+
+    def test_a_failure_the_output_names_comes_before_stderr(self):
+        mixed = {"stdout": json.dumps(CLAUDE_AUTH_RESULT), "stderr": "error: unknown option '--x'\n", "exit": 1}
+        self.plan(mixed)
+        with self.assertRaises(BackendError) as caught:
+            self.backend(retries=2).complete("x")
+        self.assertEqual(caught.exception.kind, "auth")
+        self.assertEqual(len(self.calls()), 1)
+        self.record.write_text("", encoding="utf-8")
+        self.plan({"stdout": "loading...\n", "stderr": "Not logged in · Please run /login\n", "exit": 1})
+        with self.assertRaises(BackendError) as caught:
+            self.backend(retries=2).run_agent("task", None, self.workdir)
+        self.assertEqual(caught.exception.kind, "auth")
+        self.assertEqual(len(self.calls()), 1)
+        self.record.write_text("", encoding="utf-8")
+        self.plan({"stdout": "loading...\n", "stderr": "something odd\n", "exit": 1}, OK)
+        self.assertEqual(self.backend(retries=1).complete("x"), "OK")  # unknown: retried as before
 
     def test_an_argument_the_detected_version_rejects_stops_with_advice(self):
         self.plan(OK, reject=["--no-session-persistence"])
@@ -237,6 +387,38 @@ class FailureKindTest(ScriptedCLITestCase):
         self.assertEqual(caught.exception.kind, "auth")
         self.assertEqual(len(self.calls()), 1)  # 0.11.0 made 15 calls here and reported an outage
 
+    def test_no_queued_task_starts_after_the_first_failure(self):
+        """Synchronized: the parent is slow to notice, the task already running finishes, nothing new starts."""
+        (self.root / "files").mkdir()
+        suite = Suite("s", self.root, "d", "{skill_section}", {"type": "exact"}, 1.0, False, self.root / "t",
+                      self.root / "files", ())
+        tasks = [Task(f"t{i}", "train", "q", answer="1") for i in range(6)]
+        started, lock = [], threading.Lock()
+        in_flight = threading.Event()
+
+        class Agent:
+            name = "scripted"
+
+            def run_agent(self, prompt, system, cwd):
+                with lock:
+                    task = f"t{len(started)}"
+                    started.append(task)
+                if task == "t0":
+                    in_flight.wait(5)  # t1 is running when t0 fails
+                    raise BackendError("Not logged in", "auth")
+                in_flight.set()
+                backends._STOP.wait(5)  # finishes only after the failing worker said stop
+                return AgentResult("<answer>1</answer>", "", ok=True)
+
+        def slow_parent(futures, **kwargs):  # the parent sees nothing until every worker is idle
+            wait(futures, return_when=ALL_COMPLETED)
+            return wait(futures, **kwargs)
+
+        with mock.patch("wikiskill.rollout.wait", slow_parent), self.assertRaises(BackendError) as caught:
+            run_tasks(Agent(), suite, tasks, [], self.root / "stage", workers=2)
+        self.assertEqual(caught.exception.kind, "auth")  # the first failure, not what it caused elsewhere
+        self.assertEqual(sorted(started), ["t0", "t1"])  # 0.12.0 before this fix started all six here
+
     def test_a_usage_limit_stops_like_a_spent_budget_and_is_not_counted(self):
         self.plan({"stdout": lines(CODEX_LIMIT_STREAM), "exit": 1}, version="codex-cli 0.169.0")
         budget = Budget(self.root / "spend.json", 1.0)
@@ -251,6 +433,20 @@ class FailureKindTest(ScriptedCLITestCase):
         self.assertEqual(len(self.calls()), 2)
         self.assertEqual(budget.today()["unpriced_calls"], 0)  # the model did no work
         self.assertIsNone(budget.blocked())  # so tomorrow's one run a day is not used up either
+
+    def test_codex_spend_caps_stop_and_a_short_429_is_retried(self):
+        self.plan({"stdout": lines(turn_failed("Your workspace is out of credits. Add credits to continue.")),
+                   "exit": 1}, version="codex-cli 0.172.0")
+        with self.assertRaises(BackendError) as caught:
+            self.backend("codex", retries=2).complete("x")
+        self.assertEqual(caught.exception.kind, "billing")
+        self.assertNotIsInstance(caught.exception, BudgetExceeded)  # not a pause that resumes by itself
+        self.assertEqual(len(self.calls()), 1)
+        self.record.write_text("", encoding="utf-8")
+        self.plan({"stdout": lines(turn_failed("429 rate limit reached")), "exit": 1}, CODEX_OK,
+                  version="codex-cli 0.172.0")
+        self.assertEqual(self.backend("codex", retries=1).complete("x"), "OK")
+        self.assertEqual(len(self.calls()), 2)
 
     def test_a_usage_limit_on_stderr_alone_is_recognised_too(self):
         self.plan({"stderr": "Claude AI usage limit reached\n", "exit": 1})

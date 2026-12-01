@@ -3,7 +3,9 @@
 The argument lists of an unknown version are the ones wikiskill 0.11.0 used (verified with
 claude 2.1.295 and codex-cli 0.146.1, and still accepted by claude 2.1.325 and codex-cli 0.169.0).
 A capability changes them only once the version is known to have it, so a version that cannot
-be read never makes things worse than before.
+be read never makes things worse than before. A version known to lack what an unattended run needs
+(REQUIRED) gets no arguments at all: `unsupported` says why, and the caller asks for an update or for
+arguments written in a config file.
 
 To follow a new CLI release, add a row to CAPABILITIES and use it in base_args / call_args.
 """
@@ -36,6 +38,10 @@ CAPABILITIES: dict[str, dict[str, Version]] = {
         # model provider (a gateway), and --trust would save trust for every temporary task folder.
     },
 }
+# what the automatic arguments need: without --safe-mode an unattended claude run would load the user's
+# hooks, plugins, MCP servers and CLAUDE.md, and the agent runs with bypassPermissions
+REQUIRED = {"claude": {"safe_mode": "--safe-mode"}, "codex": {}}
+MIN_COST_CAP_USD = 0.01  # --max-budget-usd is written in cents: less than this cannot be passed
 WEB_TOOLS = ("WebFetch", "WebSearch")
 OUTSIDE_TOOLS = ("CronCreate", "CronDelete", "CronList", "ScheduleWakeup", "PushNotification", "SendMessage",
                  "RemoteTrigger")
@@ -48,7 +54,7 @@ class CliInfo:
 
     kind: str
     version: Version | None = None
-    raw: str = ""  # the first line `--version` printed
+    raw: str = ""  # the first line `--version` printed (kept for callers; never shown, it may be anything)
 
     def has(self, capability: str) -> bool:
         since = CAPABILITIES[self.kind].get(capability)
@@ -56,13 +62,35 @@ class CliInfo:
 
     def label(self) -> str:
         if self.version is None:
-            return f"{self.kind} (version unknown{f': {self.raw!r}' if self.raw else ''})"
-        return f"{self.kind} {'.'.join(map(str, self.version))}"
+            return f"{self.kind} (version unknown)"
+        return f"{self.kind} {_dotted(self.version)}"
+
+
+def _dotted(version: Version) -> str:
+    return ".".join(map(str, version))
 
 
 def unknown(kind: str) -> CliInfo:
     _check_kind(kind)
     return CliInfo(kind)
+
+
+def unsupported(info: CliInfo) -> str | None:
+    """Why the automatic arguments cannot be used with this version; None when they can or it is unknown."""
+    if info.version is None:
+        return None
+    for capability, flag in REQUIRED[info.kind].items():
+        if not info.has(capability):
+            since = _dotted(CAPABILITIES[info.kind][capability])
+            return (f"{info.label()} has no {flag} (added in {since}), so an unattended run would load the "
+                    "user's own hooks, plugins and MCP servers")
+    return None
+
+
+def cost_cap(usd: float) -> str | None:
+    """`usd` as --max-budget-usd takes it, rounded down so it never exceeds `usd`; None below the minimum."""
+    cents = int(round(usd * 100, 6) // 1)  # round first: 0.29 * 100 is 28.999999999999996
+    return f"{cents / 100:.2f}" if cents >= MIN_COST_CAP_USD * 100 else None
 
 
 def parse_version(kind: str, output: str) -> CliInfo:
@@ -80,8 +108,9 @@ class CallSpec:
     mode: str  # "complete": one text answer without tools | "agent": work with tools in a folder
     model: str | None = None
     system_file: str | None = None  # claude: file holding the system prompt
-    cwd: str | None = None  # codex: the working root (-C)
-    max_cost_usd: float | None = None  # stop this one call at this cost, where the CLI can
+    cwd: str | None = None  # codex: the working root (-C); without it codex works in the process's folder
+    # stop this one call at about this cost, where the CLI can (claude: an estimate the CLI may overshoot)
+    max_cost_usd: float | None = None
 
 
 def base_args(kind: str, mode: str, info: CliInfo | None = None) -> tuple[str, ...]:
@@ -89,35 +118,39 @@ def base_args(kind: str, mode: str, info: CliInfo | None = None) -> tuple[str, .
     _check_kind(kind)
     if mode not in MODES:
         raise ValueError(f"unknown call mode {mode!r}")
-    info = info or unknown(kind)
     if kind == "codex":
         sandbox = "read-only" if mode == "complete" else "workspace-write"
         return ("exec", "--json", "--skip-git-repo-check", "--ephemeral", "--sandbox", sandbox,
                 "-c", "web_search=disabled")
-    # an unknown version gets --safe-mode as before; only a version known to be too old loses it
-    safe = () if info.version is not None and not info.has("safe_mode") else ("--safe-mode",)
+    info = info or unknown(kind)
+    # always --safe-mode: a version known to lack it is refused by `unsupported`, never run without it
     if mode == "complete":
-        return ("-p", *safe, "--output-format", "json", "--tools", "", "--no-session-persistence")
+        return ("-p", "--safe-mode", "--output-format", "json", "--tools", "", "--no-session-persistence")
     denied = WEB_TOOLS + (OUTSIDE_TOOLS if info.has("outside_tools") else ())
-    return ("-p", *safe, "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions",
+    return ("-p", "--safe-mode", "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions",
             "--disallowedTools", ",".join(denied), "--no-session-persistence")
 
 
 def call_args(kind: str, base: Sequence[str], spec: CallSpec, info: CliInfo | None = None,
               model_flag: str | None = None) -> list[str]:
-    """`base` plus what changes from call to call: model, system prompt file, folder, cost cap."""
+    """`base` plus what changes from call to call: model, system prompt file, folder, cost cap.
+
+    A cost cap below MIN_COST_CAP_USD raises ValueError: check `cost_cap` first and stop before the call."""
     _check_kind(kind)
     info = info or unknown(kind)
     args = list(base)
     if spec.model:
         args += [model_flag or ("--model" if kind == "claude" else "-m"), spec.model]
     if kind == "codex":  # no system-prompt flag: join_prompt puts the system text in front of the prompt
-        return [*args, "-C", str(spec.cwd), "-"]
+        return [*args, *(["-C", str(spec.cwd)] if spec.cwd is not None else []), "-"]
     if spec.system_file:  # an agent keeps Claude Code's own prompt and gets the task prompt + skills appended
         args += ["--system-prompt-file" if spec.mode == "complete" else "--append-system-prompt-file",
                  spec.system_file]
     if spec.max_cost_usd is not None and info.has("max_budget_usd"):
-        args += ["--max-budget-usd", f"{max(spec.max_cost_usd, 0.01):.2f}"]
+        cap = cost_cap(spec.max_cost_usd)
+        if cap is None:
+            raise ValueError(f"a cost cap of ${spec.max_cost_usd} is below the smallest one, ${MIN_COST_CAP_USD}")
+        args += ["--max-budget-usd", cap]
     return args
 
 

@@ -52,6 +52,28 @@ CODEX_LIMIT_STREAM = [
     {"type": "error", "message": CODEX_LIMIT},
     {"type": "turn.failed", "error": {"message": CODEX_LIMIT}},
 ]
+# codex-cli 0.172.0 wording (codex-rs/protocol/src/error.rs): an owner or admin has to act, waiting does not help
+CODEX_BILLING = (
+    "Your workspace is out of credits. Add credits to continue.",
+    "Your workspace is out of credits. Ask your workspace owner to refill in order to continue.",
+    "You hit your spend cap set in your workspace. Increase your spend cap to continue.",
+    "You hit your spend cap set by the owner of your workspace. Ask an owner to increase your spend cap to continue.",
+    "Your API key has reached its spend limit.",
+    "Your API organization has reached its spend limit.",
+    "Quota exceeded. Check your plan and billing details.",
+)
+# ... and wording that waiting fixes: the plan's usage limit (stop, resume after the reset) or a short 429
+CODEX_USAGE = ("You’ve hit your usage limit. Try again at 4:26 AM.",
+               "You’ve hit your usage limit for gpt-x. Switch to another model now, or try again at 4:26 AM.")
+CODEX_TRANSIENT = {"429 rate limit reached": "rate_limit", "rate limit exceeded: slow down": "rate_limit",
+                   "exceeded retry limit, last status: 429 Too Many Requests": "rate_limit",
+                   "Selected model is at capacity. Please try a different model.": "overloaded",
+                   "We’re currently experiencing high demand, which may cause temporary errors.": "overloaded"}
+
+
+def turn_failed(message):
+    return [{"type": "thread.started", "thread_id": "t"}, {"type": "turn.started"},
+            {"type": "error", "message": message}, {"type": "turn.failed", "error": {"message": message}}]
 
 
 def lines(events):
@@ -71,7 +93,9 @@ class VersionTest(unittest.TestCase):
             info = parse_version(kind, text)
             self.assertIsNone(info.version, (kind, text))
             self.assertFalse(info.has("safe_mode"))
-        self.assertIn("Python 3.13.5", parse_version("claude", "Python 3.13.5").label())
+        # what a wrapper printed is kept but never shown: it may be anything
+        self.assertEqual(parse_version("claude", "Python 3.13.5").raw, "Python 3.13.5")
+        self.assertEqual(parse_version("claude", "Python 3.13.5").label(), "claude (version unknown)")
         with self.assertRaises(ValueError):
             parse_version("gemini", "1.0.0")
 
@@ -94,12 +118,17 @@ class ArgumentsTest(unittest.TestCase):
             self.assertNotIn(tool, denied)
         self.assertEqual(list(agent_cli.base_args("claude", "complete", info)), V0_11[("claude", "complete")])
 
-    def test_a_claude_older_than_safe_mode_runs_without_it(self):
+    def test_a_claude_older_than_safe_mode_is_never_run_without_it(self):
+        """Dropping --safe-mode would load the user's hooks and MCP servers into a bypassPermissions run."""
         old = parse_version("claude", "2.1.100 (Claude Code)")
+        reason = agent_cli.unsupported(old)
+        self.assertIn("--safe-mode", reason)
+        self.assertIn("2.1.169", reason)
         for mode in agent_cli.MODES:
-            self.assertNotIn("--safe-mode", agent_cli.base_args("claude", mode, old))
-            self.assertIn("--no-session-persistence", agent_cli.base_args("claude", mode, old))
-        self.assertIn("--safe-mode", agent_cli.base_args("claude", "agent", parse_version("claude", "2.1.169 (Claude Code)")))
+            self.assertIn("--safe-mode", agent_cli.base_args("claude", mode, old))
+        for info in (parse_version("claude", "2.1.169 (Claude Code)"), agent_cli.unknown("claude"),
+                     parse_version("claude", "garbage"), parse_version("codex", "codex-cli 0.1.0")):
+            self.assertIsNone(agent_cli.unsupported(info), info)
 
     def test_codex_arguments_do_not_depend_on_the_version(self):
         new = parse_version("codex", "codex-cli 0.169.0")
@@ -117,10 +146,21 @@ class ArgumentsTest(unittest.TestCase):
         known = parse_version("claude", "2.1.325 (Claude Code)")
         capped = agent_cli.call_args("claude", base, spec, known)
         self.assertEqual(capped[-2:], ["--max-budget-usd", "1.23"])
-        agent = agent_cli.call_args("claude", ["-p"], CallSpec("agent", system_file="/tmp/s.md", max_cost_usd=0.0), known)
+        agent = agent_cli.call_args("claude", ["-p"], CallSpec("agent", system_file="/tmp/s.md", max_cost_usd=0.019),
+                                    known)
         self.assertEqual(agent, ["-p", "--append-system-prompt-file", "/tmp/s.md", "--max-budget-usd", "0.01"])
+        with self.assertRaises(ValueError):  # never more than what is left: the caller stops before the call
+            agent_cli.call_args("claude", ["-p"], CallSpec("agent", max_cost_usd=0.004), known)
         self.assertEqual(agent_cli.call_args("codex", ["exec"], spec, model_flag="-m"),
                          ["exec", "-m", "sonnet", "-C", "/work dir", "-"])
+        self.assertEqual(agent_cli.call_args("codex", ["exec"], CallSpec("agent")), ["exec", "-"])  # no "-C None"
+
+    def test_a_cost_cap_is_rounded_down_and_never_exceeds_what_is_left(self):
+        for usd, expected in ((1.239, "1.23"), (0.29, "0.29"), (0.999999, "0.99"), (0.01, "0.01"), (5, "5.00"),
+                              (0.0099, None), (0.004, None), (0, None)):
+            self.assertEqual(agent_cli.cost_cap(usd), expected, usd)
+            if expected:
+                self.assertLessEqual(float(expected), usd)
         self.assertEqual(agent_cli.join_prompt("codex", " SYS \n", "ask"), "SYS\n\n---\n\nask")
         self.assertEqual(agent_cli.join_prompt("claude", "SYS", "ask"), "ask")
         self.assertEqual(agent_cli.join_prompt("codex", None, "ask"), "ask")
@@ -174,6 +214,40 @@ class ParseClaudeTest(unittest.TestCase):
         error = parse_output("claude", "agent", lines([events[0], busy])).error
         self.assertEqual((error.kind, error.retryable, error.fatal), ("rate_limit", True, False))
 
+    def test_errors_of_an_error_result_are_the_message(self):
+        """The result schema's error_during_execution carries the failure in `errors`, not in `result`."""
+        failed = {"type": "result", "subtype": "error_during_execution", "is_error": True, "total_cost_usd": 0,
+                  "errors": ["Not logged in · Please run /login"], "num_turns": 0}
+        for mode, stdout in (("complete", json.dumps(failed)), ("agent", lines([failed]))):
+            error = parse_output("claude", mode, stdout).error
+            self.assertEqual((error.kind, error.message), ("auth", NOT_LOGGED_IN), mode)
+        odd = dict(failed, errors=[None, 3, "API Error: 529 Overloaded"])
+        self.assertEqual(parse_output("claude", "agent", lines([odd])).error.kind, "overloaded")
+
+    def test_a_stream_that_ends_on_an_api_error_is_that_failure(self):
+        auth = CLAUDE_AUTH_STREAM[:3]  # the result event is missing
+        error = parse_output("claude", "agent", lines(auth)).error
+        self.assertEqual((error.kind, error.message), ("auth", NOT_LOGGED_IN))
+        # cut off while Claude Code was still retrying: what came before may have gone away
+        retrying = auth + [{"type": "system", "subtype": "api_retry", "attempt": 1, "error": "authentication_failed"}]
+        error = parse_output("claude", "agent", lines(retrying)).error
+        self.assertEqual((error.kind, error.retryable), ("incomplete", True))
+
+    def test_known_fields_of_another_type_never_raise(self):
+        odd = [
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": None},
+                                                          {"type": "thinking", "thinking": ["x"]}]}},
+            {"type": "result", "subtype": ["error_max_budget_usd"], "is_error": True, "result": None,
+             "errors": "not a list", "api_error_status": "429"},
+        ]
+        out = parse_output("claude", "agent", lines(odd))
+        self.assertEqual((out.error.kind, out.error.retryable), ("unknown", True))
+        out = parse_output("claude", "complete", json.dumps({"type": "result", "is_error": True, "result": {"a": 1},
+                                                             "subtype": {"x": 1}}))
+        self.assertTrue(out.error.retryable)
+        error = classify(None, ["rate_limit"], None, ["error_max_budget_usd"])
+        self.assertEqual(error.kind, "unknown")
+
     def test_the_cost_cap_of_one_call(self):
         capped = {"type": "result", "subtype": "error_max_budget_usd", "is_error": False, "total_cost_usd": 1.02}
         out = parse_output("claude", "agent", lines([capped]))
@@ -220,6 +294,16 @@ class ParseCodexTest(unittest.TestCase):
         self.assertTrue(out.error.fatal and out.finished)
         self.assertIsNone(out.usage)
 
+    def test_spend_caps_and_credits_are_billing_not_a_usage_limit(self):
+        for message in CODEX_BILLING:
+            error = parse_output("codex", "agent", lines(turn_failed(message))).error
+            self.assertEqual((error.kind, error.fatal, error.message), ("billing", True, message))
+        for message in CODEX_USAGE:
+            self.assertEqual(parse_output("codex", "agent", lines(turn_failed(message))).error.kind, "usage_limit")
+        for message, kind in CODEX_TRANSIENT.items():  # waiting helps: never a pause of `improve`
+            error = parse_output("codex", "agent", lines(turn_failed(message))).error
+            self.assertEqual((error.kind, error.retryable), (kind, True), message)
+
     def test_failures_without_a_known_wording_stay_retryable(self):
         for events in ([{"type": "turn.failed", "error": "plain string"}],
                        [{"type": "turn.failed", "error": {"message": "stream disconnected before completion"}}],
@@ -245,6 +329,11 @@ class ClassifyTest(unittest.TestCase):
             (dict(message=CODEX_LIMIT), "usage_limit"),
             (dict(message="Claude AI usage limit reached|1763300000"), "usage_limit"),
             (dict(message="Credit balance is too low"), "billing"),
+            (dict(message="Your API project has reached its spend limit.", status=429), "billing"),
+            (dict(message="429 rate limit reached"), "rate_limit"),
+            (dict(message="5-hour limit reached ∙ resets 11am", category="rate_limit", status=429), "usage_limit"),
+            (dict(message="Weekly limit reached ∙ resets Oct 9, 10am"), "usage_limit"),
+            (dict(message="rate limit reached", category="rate_limit", status=429), "rate_limit"),
             (dict(message="x", category="billing_error"), "billing"),
             (dict(message="x", subtype="error_max_budget_usd"), "cost_cap"),
             (dict(message="x", category="model_not_found"), "bad_model"),

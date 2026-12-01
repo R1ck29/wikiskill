@@ -12,23 +12,27 @@ owns retries, budgets and config files. This package is the in-repository foreru
 from .capabilities import (
     CAPABILITIES,
     KINDS,
+    MIN_COST_CAP_USD,
     MODES,
+    REQUIRED,
     VERIFIED,
     VERSION_ARGS,
     CallSpec,
     CliInfo,
     base_args,
     call_args,
+    cost_cap,
     join_prompt,
     parse_version,
     unknown,
+    unsupported,
 )
 from .errors import FATAL, RETRYABLE, CallError, classify, classify_exit
 from .parsing import Outcome, Usage, json_lines, parse_output
 
 __all__ = [
-    "CAPABILITIES", "FATAL", "KINDS", "MODES", "RETRYABLE", "VERIFIED", "VERSION_ARGS",
-    "CallError", "CallSpec", "CliInfo", "Outcome", "Usage",
-    "base_args", "call_args", "classify", "classify_exit", "join_prompt", "json_lines", "parse_output",
-    "parse_version", "unknown",
+    "CAPABILITIES", "FATAL", "KINDS", "MIN_COST_CAP_USD", "MODES", "REQUIRED", "RETRYABLE", "VERIFIED",
+    "VERSION_ARGS", "CallError", "CallSpec", "CliInfo", "Outcome", "Usage",
+    "base_args", "call_args", "classify", "classify_exit", "cost_cap", "join_prompt", "json_lines",
+    "parse_output", "parse_version", "unknown", "unsupported",
 ]
