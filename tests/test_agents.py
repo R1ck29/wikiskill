@@ -4,13 +4,13 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests.fakes import GOOD_SKILL
 from wikiskill.config import Suite, Task
 from wikiskill.maintainer import apply_output, build_prompt, run_maintainer, sample_traces
 from wikiskill.proposer import ReadSandbox, outcome_summary, run_proposer
 from wikiskill.scoring import Outcome
-from wikiskill.skills import MAX_SKILL_LINES
 from wikiskill.workspace import Workspace
 
 
@@ -139,9 +139,10 @@ class ProposerTest(unittest.TestCase):
     def test_system_prompt_carries_the_enforced_line_limit(self):
         suite = dataclasses.replace(self.suite, task_description="notes on {max_skill_lines}")
         backend = Replies(self.turn("finish", proposal={"action": "no_action"}))
-        run_proposer(backend, self.ws, suite, 1, self.tasks, self.outcomes)
+        with mock.patch("wikiskill.proposer.MAX_SKILL_LINES", 123):
+            run_proposer(backend, self.ws, suite, 1, self.tasks, self.outcomes)
         system = backend.systems[0]
-        self.assertIn(f"must stay within {MAX_SKILL_LINES} lines", system)
+        self.assertIn("must stay within 123 lines", system)
         self.assertIn("notes on {max_skill_lines}", system)  # the suite text is not rewritten
 
     def test_no_action_and_turn_limit(self):
