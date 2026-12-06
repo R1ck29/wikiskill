@@ -9,5 +9,5 @@ ignore = ["TRY003", "TRY300"]
 
 [lint.per-file-ignores]
 # the launcher must start on an old Python and re-run itself with a newer one, so it keeps 3.6-compatible syntax
-# (tests/test_plugin.py::test_launcher_keeps_the_old_python_syntax checks it, since these ignores only switch the autofix off)
+# (tests/test_plugin.py::test_launcher_keeps_the_old_python_syntax checks it, since these ignores stop ruff from flagging or rewriting the file)
 "skills/wikiskill/scripts/run_wikiskill.py" = ["FA100", "UP"]

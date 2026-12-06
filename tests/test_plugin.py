@@ -40,8 +40,11 @@ def old_python_problems(source):
         for sub in ast.walk(annotation):
             if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr):
                 problems.append(f"line {sub.lineno}: `X | Y` annotation is evaluated at import; use typing.Optional / Union")
-            elif isinstance(sub, ast.Subscript) and isinstance(sub.value, ast.Name) and sub.value.id in BUILTIN_GENERICS:
-                problems.append(f"line {sub.lineno}: `{sub.value.id}[...]` annotation fails at import; use typing.{sub.value.id.capitalize()}")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in BUILTIN_GENERICS:
+            problems.append(f"line {node.lineno}: `{node.value.id}[...]` fails at import; use typing.{node.value.id.capitalize()}")
+        elif isinstance(node, ast.ImportFrom) and node.module == "__future__" and any(n.name == "annotations" for n in node.names):
+            problems.append(f"line {node.lineno}: `from __future__ import annotations` needs Python 3.7")
     return problems
 
 
@@ -59,6 +62,8 @@ class LauncherTest(TempDirTest):
         self.assertTrue(old_python_problems("if (n := 1):\n    pass\n"))
         self.assertTrue(old_python_problems("from pathlib import Path\ndef f() -> Path | None:\n    return None\n"))
         self.assertTrue(old_python_problems("def f(x: list[str]):\n    return x\n"))
+        self.assertTrue(old_python_problems("Items = list[str]\n"))
+        self.assertTrue(old_python_problems("from __future__ import annotations\n"))
         self.assertEqual(old_python_problems("from typing import Optional\ndef f(x: Optional[int]):\n    return x\n"), [])
 
     def test_runs_package_from_repo_root(self):
