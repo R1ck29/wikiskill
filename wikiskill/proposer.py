@@ -90,7 +90,7 @@ def initial_context(ws: Workspace, tasks: list[Task], outcomes: dict[str, Outcom
 
 
 def render_system_prompt(suite: Suite) -> str:
-    return PROMPT.replace("{task_desc}", suite.task_description).replace("{max_skill_lines}", str(MAX_SKILL_LINES))
+    return PROMPT.replace("{max_skill_lines}", str(MAX_SKILL_LINES)).replace("{task_desc}", suite.task_description)
 
 
 def run_proposer(backend: Any, ws: Workspace, suite: Suite, iteration: int, tasks: list[Task],

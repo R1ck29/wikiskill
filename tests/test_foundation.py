@@ -6,13 +6,11 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest import mock
 
 from tests.fakes import TempDirTest
 from wikiskill.config import ConfigError, load_suite
 from wikiskill.patching import PatchError, apply_edits, unified_diff
-from wikiskill.proposer import render_system_prompt
 from wikiskill.skills import (
     MAX_SKILL_LINES,
     SkillError,
@@ -146,9 +144,6 @@ class SkillsTest(unittest.TestCase):
         self.assertNotRegex(template, r"\b\d+ lines\b",
                             "write {max_skill_lines} in the prompt instead of a number; skills.MAX_SKILL_LINES is the only source")
         self.assertIn("{max_skill_lines}", template)
-        system = render_system_prompt(SimpleNamespace(task_description="demo"))
-        self.assertIn(f"within {MAX_SKILL_LINES} lines", system)
-        self.assertNotIn("{max_skill_lines}", system)
 
     def test_skill_line_limit(self):
         def create(n):

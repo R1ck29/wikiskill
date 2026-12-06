@@ -1,3 +1,4 @@
+import dataclasses
 import hashlib
 import json
 import tempfile
@@ -9,6 +10,7 @@ from wikiskill.config import Suite, Task
 from wikiskill.maintainer import apply_output, build_prompt, run_maintainer, sample_traces
 from wikiskill.proposer import ReadSandbox, outcome_summary, run_proposer
 from wikiskill.scoring import Outcome
+from wikiskill.skills import MAX_SKILL_LINES
 from wikiskill.workspace import Workspace
 
 
@@ -22,10 +24,11 @@ class Replies:
     """complete() returns the queued replies in order."""
 
     def __init__(self, *replies):
-        self.replies, self.prompts = list(replies), []
+        self.replies, self.prompts, self.systems = list(replies), [], []
 
     def complete(self, prompt, system=None):
         self.prompts.append(prompt)
+        self.systems.append(system)
         return self.replies.pop(0)
 
 
@@ -132,6 +135,14 @@ class ProposerTest(unittest.TestCase):
         self.assertIn("invalid skill name", backend.prompts[6])
         transcript = (self.ws.runs / "iter_001" / "proposer_transcript.md").read_text(encoding="utf-8")
         self.assertIn("## Turn 7", transcript)
+
+    def test_system_prompt_carries_the_enforced_line_limit(self):
+        suite = dataclasses.replace(self.suite, task_description="notes on {max_skill_lines}")
+        backend = Replies(self.turn("finish", proposal={"action": "no_action"}))
+        run_proposer(backend, self.ws, suite, 1, self.tasks, self.outcomes)
+        system = backend.systems[0]
+        self.assertIn(f"must stay within {MAX_SKILL_LINES} lines", system)
+        self.assertIn("notes on {max_skill_lines}", system)  # the suite text is not rewritten
 
     def test_no_action_and_turn_limit(self):
         backend = Replies(self.turn("finish", proposal={"action": "no_action"}))
