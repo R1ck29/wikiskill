@@ -1,4 +1,5 @@
 """Plugin packaging: the skill launcher, the manifests and tools/integrate.py."""
+import ast
 import json
 import shutil
 import subprocess
@@ -16,12 +17,50 @@ SKILL = REPO / "skills" / "wikiskill"
 LAUNCHER = SKILL / "scripts" / "run_wikiskill.py"
 
 
+OLD_PYTHON = (3, 6)
+BUILTIN_GENERICS = {"list", "dict", "set", "frozenset", "tuple", "type"}
+
+
+def old_python_problems(source):
+    """Why `source` would not even import on the oldest Python the launcher supports ([] if it would)."""
+    try:
+        tree = ast.parse(source, feature_version=OLD_PYTHON)
+    except SyntaxError as e:
+        return [f"syntax newer than Python {OLD_PYTHON[0]}.{OLD_PYTHON[1]}: {e.msg} (line {e.lineno})"]
+    annotations = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            annotations += [a.annotation for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs,
+                                                   node.args.vararg, node.args.kwarg) if a and a.annotation]
+            annotations += [node.returns] if node.returns else []
+        elif isinstance(node, ast.AnnAssign):
+            annotations.append(node.annotation)
+    problems = []
+    for annotation in annotations:
+        for sub in ast.walk(annotation):
+            if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr):
+                problems.append(f"line {sub.lineno}: `X | Y` annotation is evaluated at import; use typing.Optional / Union")
+            elif isinstance(sub, ast.Subscript) and isinstance(sub.value, ast.Name) and sub.value.id in BUILTIN_GENERICS:
+                problems.append(f"line {sub.lineno}: `{sub.value.id}[...]` annotation fails at import; use typing.{sub.value.id.capitalize()}")
+    return problems
+
+
 def run(*argv, cwd=None):
     return subprocess.run([sys.executable, *map(str, argv)], cwd=cwd, capture_output=True, text=True,
                           encoding="utf-8", timeout=120, check=False)
 
 
 class LauncherTest(TempDirTest):
+    def test_launcher_keeps_the_old_python_syntax(self):
+        # ruff.toml switches FA100/UP off for this file; this test is what actually guards the promise in it
+        self.assertEqual(old_python_problems(LAUNCHER.read_text(encoding="utf-8")), [])
+
+    def test_old_python_check_catches_modern_syntax(self):
+        self.assertTrue(old_python_problems("if (n := 1):\n    pass\n"))
+        self.assertTrue(old_python_problems("from pathlib import Path\ndef f() -> Path | None:\n    return None\n"))
+        self.assertTrue(old_python_problems("def f(x: list[str]):\n    return x\n"))
+        self.assertEqual(old_python_problems("from typing import Optional\ndef f(x: Optional[int]):\n    return x\n"), [])
+
     def test_runs_package_from_repo_root(self):
         result = run(LAUNCHER, "--version", cwd=self.root)  # cwd outside the repo: no accidental import
         self.assertEqual(result.returncode, 0, result.stderr)
