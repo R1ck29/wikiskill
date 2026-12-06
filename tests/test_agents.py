@@ -154,7 +154,7 @@ class PromptAttributionTest(unittest.TestCase):
         self.assertTrue(proposer.PROMPT.startswith("You are a Skill Proposer Agent"))
         self.assertNotIn("<!--", proposer.PROMPT)
         self.assertEqual(hashlib.sha256(proposer.PROMPT.encode("utf-8")).hexdigest(),
-                         "a26c09dddc0a63bf09c6d4b6b0c3a85a1a23c4b203db90e453854074f4822757")
+                         "b1c2d359e0212786ad5eeeba9a811451319dd6044a97be40ce61c5c045390ded")
 
 
 if __name__ == "__main__":

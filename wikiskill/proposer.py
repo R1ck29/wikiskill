@@ -16,7 +16,7 @@ from typing import Any
 
 from .config import Suite, Task
 from .scoring import Outcome
-from .skills import SkillError, apply_proposal, load_skills
+from .skills import MAX_SKILL_LINES, SkillError, apply_proposal, load_skills
 from .util import extract_json_object, read_prompt, read_text, truncate, write_text
 from .workspace import Workspace
 
@@ -89,10 +89,14 @@ def initial_context(ws: Workspace, tasks: list[Task], outcomes: dict[str, Outcom
     )
 
 
+def render_system_prompt(suite: Suite) -> str:
+    return PROMPT.replace("{task_desc}", suite.task_description).replace("{max_skill_lines}", str(MAX_SKILL_LINES))
+
+
 def run_proposer(backend: Any, ws: Workspace, suite: Suite, iteration: int, tasks: list[Task],
                  outcomes: dict[str, Outcome], max_turns: int = 20, min_traces: int = 4) -> dict[str, Any]:
     """Run the ReAct loop and return a validated proposal (create / patch / no_action)."""
-    system = PROMPT.replace("{task_desc}", suite.task_description)
+    system = render_system_prompt(suite)
     sandbox = ReadSandbox(ws, iteration)
     required_reads = min(min_traces, len(tasks))
     transcript = [f"# Initial context\n\n{initial_context(ws, tasks, outcomes)}"]
