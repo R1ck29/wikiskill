@@ -139,6 +139,12 @@ class SkillsTest(unittest.TestCase):
             self.assertIn('<skill name="csv-cleaning">', section)
             self.assertEqual(render_skill_section([]), "")
 
+    def test_proposer_prompt_states_the_enforced_line_limit(self):
+        template = (Path(__file__).parents[1] / "wikiskill" / "prompts" / "skill_proposer.md").read_text(encoding="utf-8")
+        self.assertNotRegex(template, r"\b\d+ lines\b",
+                            "write {max_skill_lines} in the prompt instead of a number; skills.MAX_SKILL_LINES is the only source")
+        self.assertIn("{max_skill_lines}", template)
+
     def test_skill_line_limit(self):
         def create(n):
             return {"action": "create", "name": "csv-cleaning", "purpose_md": "",
@@ -146,7 +152,7 @@ class SkillsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             apply_proposal(base / "none", create(MAX_SKILL_LINES), base / "ok")  # exactly at the limit
-            with self.assertRaisesRegex(SkillError, "limit 500"):
+            with self.assertRaisesRegex(SkillError, f"limit {MAX_SKILL_LINES}"):
                 apply_proposal(base / "none", create(MAX_SKILL_LINES + 1), base / "out")
             big = base / "big" / "csv-cleaning"  # an existing skill already over the limit
             big.mkdir(parents=True)
