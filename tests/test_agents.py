@@ -1,8 +1,10 @@
+import dataclasses
 import hashlib
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests.fakes import GOOD_SKILL
 from wikiskill.config import Suite, Task
@@ -22,10 +24,11 @@ class Replies:
     """complete() returns the queued replies in order."""
 
     def __init__(self, *replies):
-        self.replies, self.prompts = list(replies), []
+        self.replies, self.prompts, self.systems = list(replies), [], []
 
     def complete(self, prompt, system=None):
         self.prompts.append(prompt)
+        self.systems.append(system)
         return self.replies.pop(0)
 
 
@@ -133,6 +136,15 @@ class ProposerTest(unittest.TestCase):
         transcript = (self.ws.runs / "iter_001" / "proposer_transcript.md").read_text(encoding="utf-8")
         self.assertIn("## Turn 7", transcript)
 
+    def test_system_prompt_carries_the_enforced_line_limit(self):
+        suite = dataclasses.replace(self.suite, task_description="notes on {max_skill_lines}")
+        backend = Replies(self.turn("finish", proposal={"action": "no_action"}))
+        with mock.patch("wikiskill.proposer.MAX_SKILL_LINES", 123):
+            run_proposer(backend, self.ws, suite, 1, self.tasks, self.outcomes)
+        system = backend.systems[0]
+        self.assertIn("must stay within 123 lines", system)
+        self.assertIn("notes on {max_skill_lines}", system)  # the suite text is not rewritten
+
     def test_no_action_and_turn_limit(self):
         backend = Replies(self.turn("finish", proposal={"action": "no_action"}))
         self.assertEqual(run_proposer(backend, self.ws, self.suite, 1, self.tasks, self.outcomes),
@@ -154,7 +166,7 @@ class PromptAttributionTest(unittest.TestCase):
         self.assertTrue(proposer.PROMPT.startswith("You are a Skill Proposer Agent"))
         self.assertNotIn("<!--", proposer.PROMPT)
         self.assertEqual(hashlib.sha256(proposer.PROMPT.encode("utf-8")).hexdigest(),
-                         "a26c09dddc0a63bf09c6d4b6b0c3a85a1a23c4b203db90e453854074f4822757")
+                         "b1c2d359e0212786ad5eeeba9a811451319dd6044a97be40ce61c5c045390ded")
 
 
 if __name__ == "__main__":
