@@ -1,7 +1,10 @@
 """Wiki Maintainer: consolidate sampled traces into the persistent wiki (paper §3.2.2).
 
 One LLM call per iteration returns JSON edits (create/update pattern pages, rewrite
-index.md, append to logs.md) that are applied incrementally. The wiki is never reset.
+index.md, append to logs.md) that are applied incrementally. The wiki persists
+across iterations, whether a proposal is accepted or rejected. If a run stops before
+maintenance is recorded as complete, resuming restores the copy saved before that
+iteration's maintenance and reruns it.
 """
 from __future__ import annotations
 
