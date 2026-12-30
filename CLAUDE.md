@@ -48,7 +48,8 @@ Python が実行できない環境では、`skills/wikiskill/` を入れ先に�
 ## このリポジトリを開発するとき
 
 - 判断に迷ったら `skills/` の [design-principles](skills/design-principles/SKILL.md)（設計の原則）・[wikiskill-goals](skills/wikiskill-goals/SKILL.md)（目標と成功の測り方）・
-  [idea-testing](skills/idea-testing/SKILL.md)（新しいアイデアの確かめ方）を読む。開発者向けで、プラグインや `tools/integrate.py` で入れた利用者のスキルとしては読み込まれない。
+  [idea-testing](skills/idea-testing/SKILL.md)（新しいアイデアの確かめ方）を読む。開発者向けで、マーケットプレイスからのインストールと
+  `tools/integrate.py` では `wikiskill` だけが読み込まれる。`--plugin-dir` などでこのリポジトリを直接読み込むと、この 3 つも読み込まれる。
 - テスト（モデルを呼ばない）: `python3 -m unittest discover -s tests -t .`。Lint: `ruff check .`（ruff の版は `.github/workflows/test.yml` で固定）
 - `wikiskill/` は Python 3.10・標準ライブラリだけで動く書き方にする。`skills/wikiskill/scripts/run_wikiskill.py` は古い Python でも起動できる書き方を保つ。
 - 版を上げるときは `wikiskill/__init__.py` と `.claude-plugin/plugin.json` の `version` を揃える（テストが確認する）。
