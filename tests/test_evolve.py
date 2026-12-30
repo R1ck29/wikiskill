@@ -10,7 +10,7 @@ from wikiskill.evaluate import evaluate, paired_bootstrap
 from wikiskill.evolve import Evolution, EvolveOptions
 from wikiskill.review import apply_sheet, collect
 from wikiskill.scoring import HumanReviewPending, read_review_rows, write_review_sheet
-from wikiskill.util import read_text
+from wikiskill.util import append_text, read_text
 from wikiskill.workspace import Workspace
 
 
@@ -251,6 +251,38 @@ class EvolveLoopTest(unittest.TestCase):
         _copy_atomic(src, dst)
         self.assertEqual((dst / "index.md").read_text(encoding="utf-8"), "index")
         self.assertFalse(partial.exists())
+
+    def test_interrupted_maintenance_restores_the_earlier_wiki_before_it_reruns(self):
+        from wikiskill import maintainer
+        suite = load_suite(write_suite(self.root / "suite"))
+        ws = Workspace(self.root / "ws")
+        seen = []  # the wiki as each maintenance attempt found it
+
+        def wiki_files():
+            return {p.relative_to(ws.wiki).as_posix(): read_text(p) for p in ws.wiki.rglob("*.md")}
+
+        def recording_maintainer(*args):
+            seen.append(wiki_files())
+            return maintainer.run_maintainer(*args)
+
+        def stop_before_log(path, text):
+            if path.name == "logs.md" and "## Iteration 2\n" in text:
+                raise KeyboardInterrupt  # the pattern page was already edited
+            append_text(path, text)
+
+        with mock.patch("wikiskill.evolve.run_maintainer", recording_maintainer):
+            with mock.patch("wikiskill.maintainer.append_text", stop_before_log), \
+                    self.assertRaises(KeyboardInterrupt):
+                Evolution(suite, FakeBackend(), ws, self.opts).run()
+            self.assertEqual(ws.load_state()["stage"], "maintain")
+            self.assertNotEqual(wiki_files(), seen[1])  # not restored when it stops, only on resume
+            state = Evolution(suite, FakeBackend(), ws, self.opts).run()
+        self.assertEqual(len(seen), 3)  # iteration 1, iteration 2 (interrupted), iteration 2 again
+        self.assertEqual(seen[2], seen[1])
+        self.assertIn("## Iteration 1 - REJECTED", seen[2]["skill-impact.md"])  # earlier iterations are kept
+        page = read_text(ws.wiki / "patterns" / "partial-answers.md")
+        self.assertEqual(page.count("## Update (iteration 2)"), 1)  # the half-done edit is not applied twice
+        self.assertEqual([h["outcome"] for h in state["history"]], ["rejected", "accepted"])
 
     def test_review_apply_twice_keeps_original_backup(self):
         suite_dir = write_suite(self.root / "suite", with_answers=False)

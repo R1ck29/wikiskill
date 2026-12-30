@@ -1,7 +1,8 @@
 """The WikiSkill workspace: three knowledge layers plus run bookkeeping (paper §3.1).
 
     raw/      Raw Layer   - immutable training traces, one folder per iteration (write once)
-    wiki/     Wiki Layer  - index.md, logs.md, skill-impact.md, patterns/*.md (never reset)
+    wiki/     Wiki Layer  - index.md, logs.md, skill-impact.md, patterns/*.md; kept whether a proposal is
+              accepted or rejected; restored only when resuming interrupted maintenance
     skills/   Skill Layer - active skills; replaced only when a candidate passes gating
     runs/     rollout cache, proposals and candidates (lets an interrupted run resume)
     reviews/  CSV sheets for human review
