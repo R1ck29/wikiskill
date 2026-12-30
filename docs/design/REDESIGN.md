@@ -299,7 +299,7 @@ BudgetExceeded(RuntimeError)              # 今までどおり。cost_cap（1 �
 
 ### 6.5 wiki の整理（第 2〜3 段階）
 
-守ること: **wiki は消さない・巻き戻さない**（論文 §3.1）。整理で外したものは必ず `wiki/archive/` に残す。
+守ること: **wiki は消さず、スキルの提案の採否では巻き戻さない**（論文 §3.1。途中で止まった maintain の再開時に戻す動きは [ARCHITECTURE.md](../ARCHITECTURE.md) 2 章）。整理で外したものは必ず `wiki/archive/` に残す。
 `wiki/archive/` はメンテナにも提案者の最初の入力にも入れない（提案者は `read_file` で読める）。
 
 **(a) lint（モデルを呼ばない）** `wikiskill lint <workspace>`（終了コード 0 = 問題なし、1 = 問題あり）と、各反復の maintain の後に自動で実行。
