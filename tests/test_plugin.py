@@ -120,6 +120,11 @@ class LauncherTest(TempDirTest):
         self.assertEqual(manifest["version"], __version__)
         self.assertEqual(manifest["license"], "MIT")
 
+    def test_marketplace_offers_only_the_wikiskill_skill(self):
+        # skills/ also holds judgment skills for developing this repository; without this list the plugin loads them all
+        marketplace = json.loads((REPO / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
+        self.assertEqual([p.get("skills") for p in marketplace["plugins"]], [["./skills/wikiskill"]])
+
     def test_frontmatter_and_launcher_reference(self):
         text = (SKILL / "SKILL.md").read_text(encoding="utf-8")
         front = text.split("---")[1]
