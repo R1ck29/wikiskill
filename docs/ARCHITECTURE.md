@@ -144,6 +144,8 @@ skills/wikiskill/scripts/run_wikiskill.py      起動スクリプト。スキル
                                                Python が 3.10 未満なら PATH 上の新しい python3.X で実行し直す
 skills/wikiskill/scripts/judgement_hook.py     UserPromptSubmit フック。評価らしい発言のときだけ「評価なら B に従って記録」という注意を
                                                Claude に渡す（判断は Claude。エラーでも発言は止めない。パッケージを読み込まないので速い）
+skills/{design-principles,wikiskill-goals,idea-testing}/  このリポジトリの開発者向けの判断基準。利用者には配らない
+                                               （marketplace.json の `skills` と integrate.py が wikiskill だけを選ぶ）
 hooks/hooks.json                               プラグインとして入れたときの同じフック
 tools/integrate.py                             グローバル設定・プラグイン・プロジェクトへ、パッケージ・docs・examples・LICENSE・NOTICE を同梱した
                                                自己完結のスキルフォルダをコピー（全体を作ってから入れ替えるので、失敗しても前の版が残る）し、
